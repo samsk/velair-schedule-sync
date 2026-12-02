@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Managed automations always get HA labels `managed` and `velair-sync`
+  (plus any yaml `labels`).
+- `season_select` always re-evaluates (outdoor state + 15 min poll) and
+  builds one `{key}_stable` wait per outdoor `climate_profiles` band so
+  Default and step-downs work without hardcoded Cold/−5 logic.
+
 ### Added
 
 - `collect.history_metrics`: windowed recorder-history aggregations

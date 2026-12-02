@@ -217,14 +217,17 @@ def test_apply_yes_stores_blocks_and_triggers(fake_ha: FakeHaServer, tmp_path: P
         {"action": "switch.turn_on", "target": {"entity_id": "switch.charge"}}
     ]
     tuv_labels = set(fake_ha.state.entities["automation.tuv_charge"]["labels"])
-    assert tuv_labels == {"heating", "managed", "tuv"}
+    assert tuv_labels == {"heating", "managed", "tuv", "velair_sync"}
     assert "managed" in fake_ha.state.labels
+    assert "velair_sync" in fake_ha.state.labels
+    assert fake_ha.state.labels["velair_sync"]["name"] == "velair-sync"
     pool_labels = set(
         fake_ha.state.entities["automation.pool_heat_only_if_outdoor_at_least_5_c"][
             "labels"
         ]
     )
     assert "managed" in pool_labels
+    assert "velair_sync" in pool_labels
     assert "heating" in pool_labels
 
     raw = yaml.safe_load(config.read_text())
@@ -315,8 +318,23 @@ def test_apply_climate_profiles_without_activate(
     assert "climate.hc1" not in fake_ha.state.profiles["cold"]["zones"]
     assert "climate.heating_eh1" in fake_ha.state.profiles["cold"]["zones"]
     season = fake_ha.state.automations["velair_season_select"]
-    assert any(t.get("above") == -20 for t in season["triggers"])
-    assert any(t.get("below") == -20 for t in season["triggers"])
+    assert any(t.get("id") == "cold_stable" for t in season["triggers"])
+    assert any(t.get("id") == "poll" for t in season["triggers"])
+    assert any(
+        t.get("trigger") == "state" and t.get("id") == "outdoor"
+        for t in season["triggers"]
+    )
+    assert not any(t.get("trigger") == "numeric_state" for t in season["triggers"])
+    assert season.get("mode") == "queued"
+    season_eid = next(
+        eid
+        for eid, ent in fake_ha.state.entities.items()
+        if ent.get("unique_id") == "velair_season_select"
+        or eid.endswith("velair_season_profile_select")
+        or "velair_season" in eid
+    )
+    season_labels = set(fake_ha.state.entities[season_eid]["labels"])
+    assert {"managed", "velair_sync", "heating"} <= season_labels
     assert fake_ha.state.forbidden_calls == []
     assert not any("activate" in w for w in fake_ha.state.writes)
     assert not any(w == "select.select_option" for w in fake_ha.state.writes)

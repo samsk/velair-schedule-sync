@@ -422,6 +422,28 @@ class FakeHaServer:
                     conf = dict(payload)
                     conf["id"] = aid
                     state.automations[aid] = conf
+                    # Mirror HA: new automations appear in the entity registry.
+                    slug = (
+                        str(conf.get("alias") or aid)
+                        .lower()
+                        .replace(" ", "_")
+                        .replace("-", "_")
+                    )
+                    eid = f"automation.{slug}"
+                    existing = next(
+                        (
+                            e
+                            for e, ent in state.entities.items()
+                            if ent.get("unique_id") == aid
+                        ),
+                        None,
+                    )
+                    if existing is None:
+                        state.entities[eid] = {
+                            "entity_id": eid,
+                            "unique_id": aid,
+                            "labels": [],
+                        }
                     self._json(200, {"result": "ok"})
                     return
 
@@ -688,7 +710,7 @@ class FakeHaServer:
                         continue
                     if mtype == "config/label_registry/create":
                         name = str(msg.get("name") or "")
-                        lid = name.lower().replace(" ", "_")
+                        lid = name.lower().replace(" ", "_").replace("-", "_")
                         entry = {
                             "label_id": lid,
                             "name": name,

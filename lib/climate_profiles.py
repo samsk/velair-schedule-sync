@@ -468,10 +468,77 @@ def set_mode_body(spec: ClimateProfileSpec) -> Dict[str, Any]:
     return {"key": spec.key, "name": spec.mode, "profile_ids": [spec.key]}
 
 
+def _jinja_str(value: str) -> str:
+    """Escape a string for use inside a Jinja single-quoted literal.
+
+    Args:
+        value: Raw string.
+    Returns:
+        Escaped string.
+    """
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _outdoor_thr(spec: ClimateProfileSpec) -> Optional[float]:
+    """Outdoor at-or-below threshold for a profile, if any.
+
+    Args:
+        spec: Profile spec.
+    Returns:
+        Threshold C or None.
+    """
+    raw = spec.when.get("outdoor_at_or_below_c")
+    if raw is None:
+        return None
+    return float(raw)
+
+
+def _stable_trigger_id(spec: ClimateProfileSpec) -> str:
+    """Template trigger id for a profile outdoor wait.
+
+    Args:
+        spec: Profile spec.
+    Returns:
+        Trigger id.
+    """
+    return f"{spec.key}_stable"
+
+
+def _duration_gate_template(
+    spec: ClimateProfileSpec, outdoor_specs: Sequence[ClimateProfileSpec]
+) -> str:
+    """Jinja for first-entry wait, stay, or step-down from a colder band.
+
+    Args:
+        spec: Profile being considered.
+        outdoor_specs: All outdoor-threshold profiles.
+    Returns:
+        Template expression wrapped in {{ }}.
+    """
+    thr = _outdoor_thr(spec)
+    assert thr is not None
+    own_id = _stable_trigger_id(spec)
+    colder = [o for o in outdoor_specs if (_outdoor_thr(o) or 999) < thr]
+    parts = [
+        f"trigger.id == '{_jinja_str(own_id)}'",
+        f"states('select.velair_mode') == '{_jinja_str(spec.mode)}'",
+    ]
+    if colder:
+        modes = ", ".join(f"'{_jinja_str(o.mode)}'" for o in colder)
+        ids = ", ".join(f"'{_jinja_str(_stable_trigger_id(o))}'" for o in colder)
+        parts.append(f"states('select.velair_mode') in [{modes}]")
+        parts.append(f"trigger.id in [{ids}]")
+    return "{{ " + " or ".join(parts) + " }}"
+
+
 def season_select_automation(
     cfg: ScheduleConfig, auto: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Build season_select automation config.
+    """Build season_select automation for every climate_profiles mode.
+
+    Always re-evaluates (season/outdoor/poll) and pick by priority. Each
+    outdoor band waits its own for_minutes via a {key}_stable template
+    trigger before first entry; warmer step-down skips a new wait.
 
     Args:
         cfg: Config.
@@ -482,35 +549,40 @@ def season_select_automation(
     specs = parse_climate_profiles(cfg)
     season = str(auto["heating_season"])
     outdoor = str(auto["outdoor"])
-    thresholds = outdoor_thresholds(specs)
+    outdoor_specs = [s for s in specs if _outdoor_thr(s) is not None]
+
     triggers: List[Dict[str, Any]] = [
         {
             "trigger": "state",
             "entity_id": season,
             "for": {"hours": 0, "minutes": 1, "seconds": 0},
-        }
+        },
+        {
+            "trigger": "state",
+            "entity_id": outdoor,
+            "id": "outdoor",
+        },
+        {
+            "trigger": "time_pattern",
+            "minutes": "/15",
+            "id": "poll",
+        },
     ]
-    for thr in thresholds:
-        delay = 30
-        for spec in specs:
-            if spec.when.get("outdoor_at_or_below_c") is not None and float(
-                spec.when["outdoor_at_or_below_c"]
-            ) == thr:
-                delay = int(spec.for_minutes)
-                break
+    for spec in outdoor_specs:
+        thr = _outdoor_thr(spec)
+        assert thr is not None
         triggers.append(
             {
-                "trigger": "numeric_state",
-                "entity_id": outdoor,
-                "below": thr,
-                "for": {"hours": 0, "minutes": delay, "seconds": 0},
-            }
-        )
-        triggers.append(
-            {
-                "trigger": "numeric_state",
-                "entity_id": outdoor,
-                "above": thr,
+                "trigger": "template",
+                "id": _stable_trigger_id(spec),
+                "value_template": (
+                    "{{ states('%s') | float(999) <= %s }}" % (outdoor, thr)
+                ),
+                "for": {
+                    "hours": 0,
+                    "minutes": int(spec.for_minutes),
+                    "seconds": 0,
+                },
             }
         )
 
@@ -523,29 +595,22 @@ def season_select_automation(
                 "state": str(spec.when["heating_season"]),
             }
         ]
-        if spec.when.get("outdoor_at_or_below_c") is not None:
+        thr = _outdoor_thr(spec)
+        if thr is not None:
             conditions.append(
-                {
-                    "condition": "numeric_state",
-                    "entity_id": outdoor,
-                    "below": float(spec.when["outdoor_at_or_below_c"]) + 1e-9,
-                }
-            )
-            # HA below is exclusive of equality in some paths; use template for <=
-            conditions = [
-                {
-                    "condition": "state",
-                    "entity_id": season,
-                    "state": str(spec.when["heating_season"]),
-                },
                 {
                     "condition": "template",
                     "value_template": (
-                        "{{ states('%s') | float(999) <= %s }}"
-                        % (outdoor, float(spec.when["outdoor_at_or_below_c"]))
+                        "{{ states('%s') | float(999) <= %s }}" % (outdoor, thr)
                     ),
-                },
-            ]
+                }
+            )
+            conditions.append(
+                {
+                    "condition": "template",
+                    "value_template": _duration_gate_template(spec, outdoor_specs),
+                }
+            )
         choose.append(
             {
                 "conditions": conditions,
@@ -562,7 +627,8 @@ def season_select_automation(
     return {
         "id": str(auto.get("id") or SEASON_SELECT_ID),
         "alias": auto.get("alias") or "Velair season profile select",
-        "mode": "single",
+        "mode": "queued",
+        "max": 10,
         "triggers": triggers,
         "conditions": [],
         "actions": [

@@ -847,6 +847,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+# Always attached to automations this tool upserts.
+MANAGED_AUTOMATION_LABELS = ("managed", "velair-sync")
+
+
 def _yaml_label_specs(auto: Dict[str, Any]) -> List[Any]:
     """Read optional labels list from an automation block.
 
@@ -904,7 +908,7 @@ def _apply_automation_labels(
     auto: Dict[str, Any],
     dry: bool,
 ) -> None:
-    """Union existing, managed, and yaml labels onto an automation entity.
+    """Union existing, managed, velair-sync, and yaml labels onto an automation.
 
     Args:
         client: HA client.
@@ -912,7 +916,10 @@ def _apply_automation_labels(
         auto: Automation yaml block.
         dry: Dry-run flag.
     """
-    wanted_specs: List[Any] = ["managed", *_yaml_label_specs(auto)]
+    wanted_specs: List[Any] = [
+        *MANAGED_AUTOMATION_LABELS,
+        *_yaml_label_specs(auto),
+    ]
     entity_id = client.find_automation_entity(str(automation_id))
     existing: List[str] = []
     if entity_id:
@@ -935,10 +942,6 @@ def _apply_automation_labels(
         return
 
     known = {str(e.get("label_id")): e for e in client.list_labels()}
-    if "managed" not in known:
-        created = client.create_label("managed")
-        known[str(created.get("label_id") or "managed")] = created
-
     resolved = [str(x) for x in existing]
     for spec in wanted_specs:
         lid = _ensure_label_id(client, spec, known)

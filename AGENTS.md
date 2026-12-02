@@ -165,8 +165,12 @@ Start a new house from `schedule.example.yaml`.
     list; optional `entity` + `temp_sensor` + `below_c`, `alias`,
     `labels`)
   - `season_select`: `id: velair_season_select`, `heating_season`,
-    `outdoor`. Selects `select.velair_mode` by priority; never activates
-    profiles from `apply` itself.
+    `outdoor`. One automation over all `climate_profiles` (any outdoor
+    bands); always re-evaluates and choose picks mode by priority with
+    each band's `for_minutes`; never activates profiles from `apply`
+    itself.
+  - Every managed automation always gets labels `managed` and
+    `velair-sync` (plus any yaml `labels`).
 - `reviews` — append-only log, written by `collect` or by the agent.
 
 ## Seasonal climate profiles
