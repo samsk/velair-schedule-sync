@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .config import ScheduleConfig
 from .resolve import (
@@ -468,6 +468,50 @@ def set_mode_body(spec: ClimateProfileSpec) -> Dict[str, Any]:
     return {"key": spec.key, "name": spec.mode, "profile_ids": [spec.key]}
 
 
+FORECAST_DIRECTIONS = frozenset({"early_only", "forecast_only"})
+MAX_OUTDOOR_SENSORS = 6
+
+
+@dataclass(frozen=True)
+class OutdoorSensor:
+    """One outdoor temperature sensor with optional sun correction.
+
+    Attributes:
+        entity: Sensor entity id.
+        sun_exposed: Apply sun bias while the sun is up.
+        sun_bias_c: K subtracted while exposed.
+        sun_min_elevation_deg: Elevation above which sun counts as up.
+        note: Optional human note.
+        is_primary: True for automations.season_select.outdoor.
+    """
+
+    entity: str
+    sun_exposed: bool = False
+    sun_bias_c: float = 0.0
+    sun_min_elevation_deg: float = 5.0
+    note: str = ""
+    is_primary: bool = False
+
+
+@dataclass(frozen=True)
+class ForecastSettings:
+    """Normalized season_select.forecast block.
+
+    Attributes:
+        entity: weather.* entity.
+        direction: early_only or forecast_only.
+        strength: Level name.
+        lookahead_h: Hourly items to scan.
+        margin_c: Threshold margin K.
+    """
+
+    entity: str
+    direction: str
+    strength: str
+    lookahead_h: int
+    margin_c: float
+
+
 def _jinja_str(value: str) -> str:
     """Escape a string for use inside a Jinja single-quoted literal.
 
@@ -477,6 +521,354 @@ def _jinja_str(value: str) -> str:
         Escaped string.
     """
     return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _fmt_num(value: float) -> str:
+    """Format a number for Jinja literals (one decimal when needed).
+
+    Args:
+        value: Number.
+    Returns:
+        Literal text.
+    """
+    if float(value).is_integer():
+        return f"{int(value)}.0"
+    return f"{float(value):.1f}"
+
+
+def outdoor_sensors(auto: Dict[str, Any]) -> List[OutdoorSensor]:
+    """Parse outdoor sensors (primary first).
+
+    Args:
+        auto: season_select automation block.
+    Returns:
+        Sensor list; always includes the primary outdoor entity.
+    """
+    primary = str(auto.get("outdoor") or "")
+    raw = auto.get("outdoor_sensors") or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    out: List[OutdoorSensor] = []
+    seen = set()
+
+    def _one(eid: str, block: Any, *, is_primary: bool) -> OutdoorSensor:
+        cfg = block if isinstance(block, dict) else {}
+        exposed = bool(cfg.get("sun_exposed") or False)
+        return OutdoorSensor(
+            entity=eid,
+            sun_exposed=exposed,
+            sun_bias_c=float(cfg.get("sun_bias_c") or 0.0),
+            sun_min_elevation_deg=float(cfg.get("sun_min_elevation_deg") or 5.0),
+            note=str(cfg.get("note") or ""),
+            is_primary=is_primary,
+        )
+
+    if primary:
+        out.append(_one(primary, raw.get(primary), is_primary=True))
+        seen.add(primary)
+    for eid, block in raw.items():
+        key = str(eid)
+        if key in seen:
+            continue
+        out.append(_one(key, block, is_primary=False))
+        seen.add(key)
+    return out
+
+
+def outdoor_schema_findings(auto: Dict[str, Any]) -> List[str]:
+    """Validate outdoor_sensors / sun_entity on a season_select block.
+
+    Args:
+        auto: Automation mapping.
+    Returns:
+        Error strings.
+    """
+    errors: List[str] = []
+    primary = str(auto.get("outdoor") or "")
+    raw = auto.get("outdoor_sensors")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return ["outdoor_sensors must be a mapping"]
+    if len(raw) > MAX_OUTDOOR_SENSORS:
+        errors.append(f"outdoor_sensors: at most {MAX_OUTDOOR_SENSORS} sensors")
+    allowed = {"sun_exposed", "sun_bias_c", "sun_min_elevation_deg", "note"}
+    any_exposed = False
+    for eid, block in raw.items():
+        key = str(eid)
+        if not key.startswith("sensor."):
+            errors.append(f"outdoor_sensors.{key}: must start with sensor.")
+        if not isinstance(block, dict):
+            errors.append(f"outdoor_sensors.{key}: must be a mapping")
+            continue
+        for field in block:
+            if str(field) not in allowed:
+                errors.append(
+                    f"outdoor_sensors.{key}: unknown field {field!r}; "
+                    f"allowed {sorted(allowed)}"
+                )
+        exposed = bool(block.get("sun_exposed") or False)
+        if exposed:
+            any_exposed = True
+            if block.get("sun_bias_c") is None:
+                errors.append(f"outdoor_sensors.{key}: sun_exposed needs sun_bias_c")
+            else:
+                try:
+                    bias = float(block["sun_bias_c"])
+                except (TypeError, ValueError):
+                    errors.append(f"outdoor_sensors.{key}: sun_bias_c must be numeric")
+                    bias = 0.0
+                if bias < 0 or bias > 10:
+                    errors.append(f"outdoor_sensors.{key}: sun_bias_c must be 0..10")
+            if block.get("sun_min_elevation_deg") is None:
+                errors.append(
+                    f"outdoor_sensors.{key}: sun_exposed needs sun_min_elevation_deg"
+                )
+            else:
+                try:
+                    elev = float(block["sun_min_elevation_deg"])
+                except (TypeError, ValueError):
+                    errors.append(
+                        f"outdoor_sensors.{key}: sun_min_elevation_deg must be numeric"
+                    )
+                    elev = 0.0
+                if elev < 0 or elev > 30:
+                    errors.append(
+                        f"outdoor_sensors.{key}: sun_min_elevation_deg must be 0..30"
+                    )
+    sun = auto.get("sun_entity")
+    if any_exposed:
+        if not sun:
+            errors.append("sun_entity required when any outdoor sensor is sun_exposed")
+        elif not str(sun).startswith("sun."):
+            errors.append(f"sun_entity must start with sun.; got {sun!r}")
+    elif sun is not None and not str(sun).startswith("sun."):
+        errors.append(f"sun_entity must start with sun.; got {sun!r}")
+    return errors
+
+
+def _sensor_reading_expr(sensor: OutdoorSensor, sun_entity: str) -> str:
+    """Jinja for one corrected outdoor reading.
+
+    Args:
+        sensor: Sensor spec.
+        sun_entity: sun.* entity id.
+    Returns:
+        Expression without braces.
+    """
+    base = f"states('{_jinja_str(sensor.entity)}') | float(999)"
+    if not sensor.sun_exposed:
+        return f"({base})"
+    elev = f"(state_attr('{_jinja_str(sun_entity)}', 'elevation') | float(-90))"
+    bias = _fmt_num(sensor.sun_bias_c)
+    min_el = _fmt_num(sensor.sun_min_elevation_deg)
+    return f"(({base}) - ({bias} if {elev} > {min_el} else 0.0))"
+
+
+def outdoor_expr(auto: Dict[str, Any]) -> str:
+    """Jinja expression for the effective outdoor temperature.
+
+    Args:
+        auto: season_select automation block.
+    Returns:
+        Expression without braces. Plain primary-only matches today's form.
+    """
+    sensors = outdoor_sensors(auto)
+    primary = str(auto.get("outdoor") or "")
+    if (
+        len(sensors) == 1
+        and sensors[0].entity == primary
+        and not sensors[0].sun_exposed
+    ):
+        return f"states('{_jinja_str(primary)}') | float(999)"
+    sun = str(auto.get("sun_entity") or "sun.sun")
+    parts = [_sensor_reading_expr(s, sun) for s in sensors]
+    if len(parts) == 1:
+        return parts[0]
+    return f"([{', '.join(parts)}] | min)"
+
+
+def outdoor_trigger_entity(auto: Dict[str, Any]) -> Any:
+    """entity_id value for the outdoor state trigger.
+
+    Args:
+        auto: Automation block.
+    Returns:
+        String when only the primary is used; list when extras exist.
+    """
+    sensors = outdoor_sensors(auto)
+    primary = str(auto.get("outdoor") or "")
+    ids = [s.entity for s in sensors]
+    if len(ids) == 1 and ids[0] == primary:
+        return primary
+    return ids
+
+
+def effective_outdoor_c(
+    readings: Mapping[str, Optional[float]],
+    sun_elevation: Optional[float],
+    sensors: Sequence[OutdoorSensor],
+) -> Optional[float]:
+    """Python mirror of outdoor_expr for forecast-check.
+
+    Args:
+        readings: entity -> temperature or None if unavailable.
+        sun_elevation: Current sun elevation degrees, or None.
+        sensors: Parsed sensors.
+    Returns:
+        Effective outdoor C, or None when all unavailable.
+    """
+    elev = -90.0 if sun_elevation is None else float(sun_elevation)
+    vals: List[float] = []
+    for sensor in sensors:
+        raw = readings.get(sensor.entity)
+        if raw is None:
+            continue
+        val = float(raw)
+        if sensor.sun_exposed and elev > float(sensor.sun_min_elevation_deg):
+            val -= float(sensor.sun_bias_c)
+        vals.append(val)
+    if not vals:
+        return None
+    return min(vals)
+
+
+def _normalize_strength_levels(raw_levels: Any) -> Dict[str, Any]:
+    """Normalize strength_levels keys (YAML may parse off as False).
+
+    Args:
+        raw_levels: Mapping or other.
+    Returns:
+        Name -> level mapping.
+    """
+    if not isinstance(raw_levels, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for name, level in raw_levels.items():
+        key = "off" if name is False or str(name) == "False" else str(name)
+        out[key] = level
+    return out
+
+
+def forecast_settings(auto: Dict[str, Any]) -> Optional[ForecastSettings]:
+    """Normalize season_select.forecast or return None when off/absent.
+
+    Args:
+        auto: Automation block.
+    Returns:
+        Settings or None.
+    """
+    raw = auto.get("forecast")
+    if raw is None or not isinstance(raw, dict):
+        return None
+    strength = str(raw.get("strength") or "off").strip()
+    if strength in ("off", "False"):
+        return None
+    levels = _normalize_strength_levels(raw.get("strength_levels"))
+    level = levels.get(strength)
+    if not isinstance(level, dict):
+        return None
+    lookahead = int(level.get("lookahead_h") or 0)
+    if lookahead <= 0:
+        return None
+    return ForecastSettings(
+        entity=str(raw.get("entity") or ""),
+        direction=str(raw.get("direction") or "early_only"),
+        strength=strength,
+        lookahead_h=lookahead,
+        margin_c=float(level.get("margin_c") or 0.0),
+    )
+
+
+def forecast_schema_findings(auto: Dict[str, Any]) -> List[str]:
+    """Validate season_select.forecast block.
+
+    Args:
+        auto: Automation mapping.
+    Returns:
+        Error strings.
+    """
+    raw = auto.get("forecast")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return ["forecast must be a mapping"]
+    errors: List[str] = []
+    allowed = {"entity", "direction", "strength", "strength_levels"}
+    for key in raw:
+        if str(key) not in allowed:
+            errors.append(f"forecast: unknown key {key!r}; allowed {sorted(allowed)}")
+    strength = str(raw.get("strength") or "off").strip()
+    levels = _normalize_strength_levels(raw.get("strength_levels"))
+    if strength in ("off", "False"):
+        return errors
+    entity = str(raw.get("entity") or "")
+    if not entity.startswith("weather."):
+        errors.append(f"forecast.entity must start with weather.; got {entity!r}")
+    direction = str(raw.get("direction") or "")
+    if direction not in FORECAST_DIRECTIONS:
+        errors.append(
+            f"forecast.direction must be one of {sorted(FORECAST_DIRECTIONS)}; "
+            f"got {direction!r}"
+        )
+    if not levels:
+        errors.append("forecast.strength_levels required when strength is not off")
+        return errors
+    if strength not in levels:
+        errors.append(f"forecast.strength {strength!r} missing from strength_levels")
+    for name, level in levels.items():
+        if not isinstance(level, dict):
+            errors.append(f"forecast.strength_levels.{name}: must be a mapping")
+            continue
+        for field in level:
+            if str(field) not in {"lookahead_h", "margin_c"}:
+                errors.append(
+                    f"forecast.strength_levels.{name}: unknown field {field!r}"
+                )
+        if name == "off":
+            continue
+        try:
+            lookahead = int(level.get("lookahead_h"))
+        except (TypeError, ValueError):
+            errors.append(
+                f"forecast.strength_levels.{name}: lookahead_h must be int 1..24"
+            )
+            lookahead = -1
+        if lookahead != -1 and not 1 <= lookahead <= 24:
+            errors.append(
+                f"forecast.strength_levels.{name}: lookahead_h must be 1..24"
+            )
+        try:
+            margin = float(level.get("margin_c"))
+        except (TypeError, ValueError):
+            errors.append(
+                f"forecast.strength_levels.{name}: margin_c must be numeric 0..3"
+            )
+            margin = -1.0
+        if margin != -1.0 and not 0 <= margin <= 3:
+            errors.append(f"forecast.strength_levels.{name}: margin_c must be 0..3")
+    return errors
+
+
+def forecast_fmin(
+    temps: Sequence[Optional[float]], lookahead_h: int
+) -> Optional[float]:
+    """Minimum of the first lookahead_h temperatures.
+
+    Args:
+        temps: Hourly temperatures (None skipped).
+        lookahead_h: How many items to consider.
+    Returns:
+        Min C or None when empty.
+    """
+    values = [
+        float(t)
+        for t in list(temps)[: max(0, int(lookahead_h))]
+        if t is not None
+    ]
+    if not values:
+        return None
+    return min(values)
 
 
 def _outdoor_thr(spec: ClimateProfileSpec) -> Optional[float]:
@@ -504,16 +896,16 @@ def _stable_trigger_id(spec: ClimateProfileSpec) -> str:
     return f"{spec.key}_stable"
 
 
-def _duration_gate_template(
+def _duration_gate_expr(
     spec: ClimateProfileSpec, outdoor_specs: Sequence[ClimateProfileSpec]
 ) -> str:
-    """Jinja for first-entry wait, stay, or step-down from a colder band.
+    """Duration-gate expression without braces.
 
     Args:
         spec: Profile being considered.
         outdoor_specs: All outdoor-threshold profiles.
     Returns:
-        Template expression wrapped in {{ }}.
+        Jinja expression.
     """
     thr = _outdoor_thr(spec)
     assert thr is not None
@@ -528,7 +920,67 @@ def _duration_gate_template(
         ids = ", ".join(f"'{_jinja_str(_stable_trigger_id(o))}'" for o in colder)
         parts.append(f"states('select.velair_mode') in [{modes}]")
         parts.append(f"trigger.id in [{ids}]")
-    return "{{ " + " or ".join(parts) + " }}"
+    return " or ".join(parts)
+
+
+def _duration_gate_template(
+    spec: ClimateProfileSpec, outdoor_specs: Sequence[ClimateProfileSpec]
+) -> str:
+    """Jinja for first-entry wait, stay, or step-down from a colder band.
+
+    Args:
+        spec: Profile being considered.
+        outdoor_specs: All outdoor-threshold profiles.
+    Returns:
+        Template expression wrapped in {{ }}.
+    """
+    return "{{ " + _duration_gate_expr(spec, outdoor_specs) + " }}"
+
+
+def _fmin_variable_template(settings: ForecastSettings) -> str:
+    """Jinja that sets fmin from weather.get_forecasts response.
+
+    Args:
+        settings: Forecast settings.
+    Returns:
+        Template string.
+    """
+    entity = _jinja_str(settings.entity)
+    n = int(settings.lookahead_h)
+    return (
+        f"{{% set e = '{entity}' %}}"
+        "{% set items = fc[e].forecast "
+        "if fc is defined and fc is mapping and e in fc else [] %}"
+        f"{{% set t = items[:{n}] | map(attribute='temperature') | list %}}"
+        "{{ (t | min) if t | length > 0 else none }}"
+    )
+
+
+def _band_condition_template(
+    *,
+    outdoor_expr_text: str,
+    thr: float,
+    gate_expr: str,
+    settings: Optional[ForecastSettings],
+) -> str:
+    """Cold-band outdoor condition template.
+
+    Args:
+        outdoor_expr_text: Effective outdoor Jinja expr.
+        thr: Band threshold C.
+        gate_expr: Duration gate expression.
+        settings: Forecast settings or None.
+    Returns:
+        Wrapped template.
+    """
+    thr_txt = _fmt_num(thr)
+    measured = f"({outdoor_expr_text}) <= {thr_txt} and ({gate_expr})"
+    if settings is None:
+        return "{{ " + measured + " }}"
+    hit = f"fmin is number and fmin <= {_fmt_num(thr + settings.margin_c)}"
+    if settings.direction == "forecast_only":
+        return "{{ " + f"({hit}) if fmin is number else ({measured})" + " }}"
+    return "{{ " + f"({measured}) or ({hit})" + " }}"
 
 
 def season_select_automation(
@@ -539,6 +991,8 @@ def season_select_automation(
     Always re-evaluates (season/outdoor/poll) and pick by priority. Each
     outdoor band waits its own for_minutes via a {key}_stable template
     trigger before first entry; warmer step-down skips a new wait.
+    Optional outdoor_sensors and forecast blocks adjust the outdoor
+    expression and Cold choose conditions.
 
     Args:
         cfg: Config.
@@ -548,8 +1002,10 @@ def season_select_automation(
     """
     specs = parse_climate_profiles(cfg)
     season = str(auto["heating_season"])
-    outdoor = str(auto["outdoor"])
     outdoor_specs = [s for s in specs if _outdoor_thr(s) is not None]
+    out_expr = outdoor_expr(auto)
+    outdoor_entity = outdoor_trigger_entity(auto)
+    settings = forecast_settings(auto)
 
     triggers: List[Dict[str, Any]] = [
         {
@@ -559,7 +1015,7 @@ def season_select_automation(
         },
         {
             "trigger": "state",
-            "entity_id": outdoor,
+            "entity_id": outdoor_entity,
             "id": "outdoor",
         },
         {
@@ -576,7 +1032,7 @@ def season_select_automation(
                 "trigger": "template",
                 "id": _stable_trigger_id(spec),
                 "value_template": (
-                    "{{ states('%s') | float(999) <= %s }}" % (outdoor, thr)
+                    "{{ " + out_expr + " <= " + _fmt_num(thr) + " }}"
                 ),
                 "for": {
                     "hours": 0,
@@ -597,20 +1053,34 @@ def season_select_automation(
         ]
         thr = _outdoor_thr(spec)
         if thr is not None:
-            conditions.append(
-                {
-                    "condition": "template",
-                    "value_template": (
-                        "{{ states('%s') | float(999) <= %s }}" % (outdoor, thr)
-                    ),
-                }
-            )
-            conditions.append(
-                {
-                    "condition": "template",
-                    "value_template": _duration_gate_template(spec, outdoor_specs),
-                }
-            )
+            gate = _duration_gate_expr(spec, outdoor_specs)
+            if settings is None:
+                conditions.append(
+                    {
+                        "condition": "template",
+                        "value_template": (
+                            "{{ " + out_expr + " <= " + _fmt_num(thr) + " }}"
+                        ),
+                    }
+                )
+                conditions.append(
+                    {
+                        "condition": "template",
+                        "value_template": "{{ " + gate + " }}",
+                    }
+                )
+            else:
+                conditions.append(
+                    {
+                        "condition": "template",
+                        "value_template": _band_condition_template(
+                            outdoor_expr_text=out_expr,
+                            thr=thr,
+                            gate_expr=gate,
+                            settings=settings,
+                        ),
+                    }
+                )
         choose.append(
             {
                 "conditions": conditions,
@@ -624,6 +1094,37 @@ def season_select_automation(
             }
         )
 
+    actions: List[Dict[str, Any]] = []
+    if settings is not None:
+        actions.append(
+            {
+                "action": "weather.get_forecasts",
+                "data": {"type": "hourly"},
+                "target": {"entity_id": settings.entity},
+                "response_variable": "fc",
+                "continue_on_error": True,
+            }
+        )
+        actions.append(
+            {
+                "variables": {
+                    "fmin": _fmin_variable_template(settings),
+                }
+            }
+        )
+    actions.append(
+        {
+            "choose": choose,
+            "default": [
+                {
+                    "action": "select.select_option",
+                    "target": {"entity_id": "select.velair_mode"},
+                    "data": {"option": "Default"},
+                }
+            ],
+        }
+    )
+
     return {
         "id": str(auto.get("id") or SEASON_SELECT_ID),
         "alias": auto.get("alias") or "Velair season profile select",
@@ -631,18 +1132,7 @@ def season_select_automation(
         "max": 10,
         "triggers": triggers,
         "conditions": [],
-        "actions": [
-            {
-                "choose": choose,
-                "default": [
-                    {
-                        "action": "select.select_option",
-                        "target": {"entity_id": "select.velair_mode"},
-                        "data": {"option": "Default"},
-                    }
-                ],
-            }
-        ],
+        "actions": actions,
     }
 
 

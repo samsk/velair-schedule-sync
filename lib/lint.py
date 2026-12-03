@@ -934,6 +934,8 @@ def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
     from .climate_profiles import (
         PROTECTED_AUTOMATION_IDS,
         SEASON_SELECT_ID,
+        forecast_schema_findings,
+        outdoor_schema_findings,
         schema_findings,
     )
     from .collect import check_collect
@@ -1026,6 +1028,28 @@ def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
                         f"automations.{name}",
                         "-",
                         "season_select needs climate_profiles",
+                    )
+                )
+            for msg in outdoor_schema_findings(auto):
+                out.append(
+                    Finding(
+                        "builtin",
+                        "config_schema",
+                        "error",
+                        f"automations.{name}",
+                        "-",
+                        msg,
+                    )
+                )
+            for msg in forecast_schema_findings(auto):
+                out.append(
+                    Finding(
+                        "builtin",
+                        "config_schema",
+                        "error",
+                        f"automations.{name}",
+                        "-",
+                        msg,
                     )
                 )
     if cfg.climate_profiles and not any(

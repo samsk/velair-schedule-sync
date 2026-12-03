@@ -192,6 +192,27 @@ class HaClient:
         """
         return self.get("/api/config")
 
+    def render_template(
+        self, template: str, variables: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """Render a Jinja template via HA (read-only).
+
+        Args:
+            template: Template string (may include {{ }}).
+            variables: Optional template variables.
+        Returns:
+            Rendered text.
+        """
+        body: Dict[str, Any] = {"template": template}
+        if variables:
+            body["variables"] = variables
+        result = self.request("POST", "/api/template", body, write=False)
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result
+        return str(result)
+
     def get_automation_config(self, automation_id: str) -> Any:
         """Fetch automation config by id.
 

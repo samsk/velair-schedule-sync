@@ -134,9 +134,10 @@ Start a new house from `schedule.example.yaml`.
 - `context` — human notes for the next run: `summary`, `tariff`,
   `house`, `entity_roles`, `design_notes`, `heating_curves`, `data_used`,
   `expectations`. Prose except `heating_curves`, which `validate` checks
-  for known keys only (not used for control yet). `heating_curves` holds
-  per-circuit panel numbers: warm/design/max supply, room influence,
-  room-value offset (`room_offset_k`), design outdoor.
+  for known keys only (not used for control yet). `house` may list
+  `areas_m2` (per climate/zone) and `heated_m2` for reading thermal UA as
+  W/m²K. `heating_curves` holds per-circuit panel numbers: warm/design/max
+  supply, room influence, room-value offset (`room_offset_k`), design outdoor.
 - `specifiers` — named time windows (`start`, `end`, `days`). A string
   value is an alias. Low-tariff windows start with `LT_`.
 - `rules` — machine-checked constraints in two layers: `disable` (turn off
@@ -183,13 +184,17 @@ Start a new house from `schedule.example.yaml`.
   - `time_switch`: `id`, `triggers` (`at` specifier token + `weekday`
     list; optional `entity` + `temp_sensor` + `below_c`, `alias`,
     `labels`)
-  - `season_select`: `id: velair_season_select`, `heating_season`,
-    `outdoor`. One automation over all `climate_profiles` (any outdoor
-    bands); always re-evaluates and choose picks mode by priority with
-    each band's `for_minutes`; never activates profiles from `apply`
-    itself.
-  - Every managed automation always gets labels `managed` and
-    `velair-sync` (plus any yaml `labels`).
+   - `season_select`: `id: velair_season_select`, `heating_season`,
+     `outdoor`. Optional `sun_entity`, `outdoor_sensors` (per-sensor
+     `sun_exposed` / `sun_bias_c` / `sun_min_elevation_deg`; effective
+     outdoor is the min of corrected readings), and `forecast`
+     (`entity`, `direction` early_only|forecast_only, `strength`,
+     `strength_levels`). One automation over all `climate_profiles`;
+     always re-evaluates and choose picks mode by priority with each
+     band's `for_minutes`; never activates profiles from `apply` itself.
+     `strength: off` (or no forecast block) equals measured-only today.
+   - Every managed automation always gets labels `managed` and
+     `velair-sync` (plus any yaml `labels`).
 - `reviews` — append-only log, written by `collect` or by the agent.
 
 ## Seasonal climate profiles
@@ -212,6 +217,12 @@ Start a new house from `schedule.example.yaml`.
   restore a profile. `apply --profile Summer` skips climate_profiles.
 - Never run `apply-yes` unless asked in that turn. Record active profile,
   thresholds, priority, period, and result in `reviews` / `data_used`.
+- Forecast entry/hold (`automations.season_select.forecast`) starts Cold
+  earlier and keeps it through short warm-ups when the hourly forecast is
+  still cold. Sun-exposed outdoor sensors need `sun_bias_c`; tune with
+  `make forecast ARGS='--bias-days 12'`. Check Cold is active at LT start
+  on forecast-cold nights. Strength presets are assumptions; retune from
+  repeated reviews.
 
 ## Schedule nodes
 
@@ -282,6 +293,7 @@ make test                           # HA connection, read-only
 make collect ARGS='--since <date> --dry-run'
 make collect ARGS='--since <date>'  # appends a review
 make thermal ARGS='--since <date> --dry-run'  # UA/tau fit, no writes
+make forecast ARGS='[--bias-days 12]'  # outdoor+forecast decision, read-only
 make apply                          # dry-run diff, 0 writes
 make apply-yes                      # only when asked; writes a backup
 make restore ARGS='backups/<file>.yaml'

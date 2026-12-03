@@ -48,6 +48,10 @@ Import or list:
   `collect.thermal.rooms` / `tau_rooms`). Prefer main living floors; skip
   biased or misplaced sensors. Confirm a few days of climate history remain
   in the recorder (retention often ~10–20 days).
+- **Outdoor sensors**: list `sensor.*` with `device_class: temperature`
+  (and outdoor/outside/garden/terrace/north/south/wall in the name or area).
+  Check `sun.sun` exists. List `weather.*` entities and whether hourly
+  forecast is supported (`supported_features` includes hourly).
 - **Tariff signal**: a tariff sensor or switch (HT/LT state) if present.
  Its history shows the real LT/HT clocks.
 - **Recent history** (7–14 days): setpoints, room temps, outdoor temp,
@@ -127,6 +131,10 @@ For each climate entity:
 ### House
 
 - Size, insulation, building mass (heavy brick/concrete vs light).
+- Heated floor area per circuit (m²), plus unheated zones (e.g. basement).
+  Store under `context.house.areas_m2` (entity or zone key → m²) and
+  `heated_m2` total. Used with `make thermal` UA to judge W/m²K and design
+  W/m²; not used for control.
 - Location climate: typical winter outdoor temps, design temperature.
 - Season: when does heating start and stop? Any heating-season sensor?
 
@@ -140,6 +148,13 @@ For each climate entity:
 ### Measurement
 
 - Which sensors are trusted for energy, COP, outdoor temp?
+- Outdoor air sensors: which entity, which wall/side, in direct sun, near a
+  wall or heat source, height? Is there a shaded (north) second sensor?
+  Which one should drive Cold? If sun-exposed, propose `sun_bias_c` from
+  `make forecast ARGS='--bias-days 12'` and confirm with the user; write
+  `automations.season_select.outdoor_sensors` + `sun_entity`.
+- Weather forecast entity for Cold entry/hold (`weather.*` with hourly
+  forecast)? Strength off/light/medium/strong (default medium, early_only)?
 - Comfort reference indoor temperature for thermal fit when room history is
   missing (default ~21 °C)? Which climates best represent the main envelope
   (`collect.thermal.rooms`) vs cool-down per circuit (`tau_rooms`)?
@@ -148,9 +163,10 @@ For each climate entity:
 
 ## Step 3: Write the config
 
-- `context`: summary, tariff, house, `entity_roles` (one line per climate),
- `design_notes` (interactions, priorities, assumptions), `expectations`
- (comfort targets per circuit and time, backup heater = 0, LT share).
+- `context`: summary, tariff, house (incl. `areas_m2` / `heated_m2` when
+ known), `entity_roles` (one line per climate), `design_notes`
+ (interactions, priorities, assumptions), `expectations` (comfort targets
+ per circuit and time, backup heater = 0, LT share).
 - `specifiers`: LT/HT windows and room-usage windows.
 - `rules.user`: `max_step_up` for high-temp circuits and buffers,
  `no_overlap_above` for loads that must not stack, `max_temp_outside` for
@@ -166,7 +182,12 @@ For each climate entity:
   `produced_metric`, `outdoor_metric`, `reference_indoor_c`, `rooms`
   (envelope mean), `tau_rooms` (per-circuit cool-down), `min_days`,
   `min_cooldown_hours`. Omit the block only when those inputs are missing;
-  note the gap in `design_notes`.
+  note the gap in `design_notes`. If the primary outdoor sensor is
+  sun-exposed and a shade sensor exists, prefer the shade sensor for
+  `collect.thermal.outdoor_metric`.
+- `automations.season_select.outdoor_sensors` / `sun_entity` when outdoor
+  sensors are known; `forecast` when a weather entity with hourly forecast
+  exists (default early_only, medium).
 
 ## Step 4: Verify and hand over
 

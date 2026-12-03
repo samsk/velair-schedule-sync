@@ -1125,10 +1125,28 @@ def _apply_season_select(
     aid = str(auto.get("id") or SEASON_SELECT_ID)
     if aid in PROTECTED_AUTOMATION_IDS:
         raise RuntimeError(f"automations.{name}: refuses protected id {aid}")
+    from lib.climate_profiles import forecast_settings, outdoor_sensors
+
     conf = season_select_automation(cfg, auto)
     print(f"automation {name} id={aid}")
     print(f"{name} triggers -> {conf['triggers']}")
-    print(f"{name} actions -> choose modes + Default")
+    sensors = outdoor_sensors(auto)
+    if any(s.sun_exposed or not s.is_primary for s in sensors):
+        bits = []
+        for s in sensors:
+            flag = "sun" if s.sun_exposed else "shade"
+            bits.append(f"{s.entity}({flag},bias={s.sun_bias_c})")
+        print(f"{name} outdoor_sensors -> {', '.join(bits)}")
+        if auto.get("sun_entity"):
+            print(f"{name} sun_entity -> {auto.get('sun_entity')}")
+    settings = forecast_settings(auto)
+    if settings is not None:
+        print(
+            f"{name} forecast -> {settings.entity} {settings.direction} "
+            f"{settings.strength} lookahead={settings.lookahead_h}h "
+            f"margin={settings.margin_c}"
+        )
+    print(f"{name} actions -> {'forecast + ' if settings else ''}choose modes + Default")
     if not dry:
         try:
             existing = client.get_automation_config(str(aid))
@@ -1519,6 +1537,216 @@ def cmd_thermal(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_forecast_check(args: argparse.Namespace) -> int:
+    """Read-only forecast and outdoor decision check.
+
+    Args:
+        args: CLI args with optional --bias-days.
+    Returns:
+        Exit code.
+    """
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from lib.climate_profiles import (
+        _outdoor_thr,
+        effective_outdoor_c,
+        forecast_fmin,
+        forecast_settings,
+        outdoor_expr,
+        outdoor_sensors,
+        parse_climate_profiles,
+    )
+    from lib.history import local_tz, parse_history
+    from lib.outdoor_bias import hourly_bias, suggest_sun_bias
+
+    cfg = _cfg(args.config)
+    auto = None
+    for name, block in (cfg.automations or {}).items():
+        if isinstance(block, dict) and block.get("type") == "season_select":
+            auto = block
+            break
+    if not isinstance(auto, dict):
+        print("no season_select automation")
+        return 1
+    client = load_connection(args.url, args.token, ROOT)
+    client.allow_writes = False
+    sensors = outdoor_sensors(auto)
+    settings = forecast_settings(auto)
+    try:
+        ha_tz = str((client.get_config() or {}).get("time_zone") or "")
+    except Exception:
+        ha_tz = ""
+    zone = ZoneInfo(ha_tz) if ha_tz else local_tz()
+
+    readings: Dict[str, Optional[float]] = {}
+    print("# outdoor sensors")
+    for sensor in sensors:
+        st = client.get_state(sensor.entity)
+        raw = None
+        if st is not None:
+            try:
+                raw = float(st.get("state"))
+            except (TypeError, ValueError):
+                raw = None
+        readings[sensor.entity] = raw
+        flag = "sun" if sensor.sun_exposed else "shade"
+        print(
+            f"  {sensor.entity}: raw={raw} {flag} "
+            f"bias={sensor.sun_bias_c} min_el={sensor.sun_min_elevation_deg}"
+        )
+    sun_el = None
+    sun_entity = str(auto.get("sun_entity") or "sun.sun")
+    sun_st = client.get_state(sun_entity)
+    if sun_st is not None:
+        try:
+            sun_el = float((sun_st.get("attributes") or {}).get("elevation"))
+        except (TypeError, ValueError):
+            sun_el = None
+    print(f"  {sun_entity} elevation={sun_el}")
+    eff = effective_outdoor_c(readings, sun_el, sensors)
+    print(f"  effective_outdoor_c={eff}")
+    out_expr = outdoor_expr(auto)
+    try:
+        rendered_out = client.render_template("{{ " + out_expr + " }}")
+        print(f"  ha_render outdoor={rendered_out}")
+        try:
+            rend_f = float(rendered_out)
+            if eff is not None and abs(rend_f - eff) > 0.15:
+                print("  MISMATCH outdoor python vs HA render")
+        except ValueError:
+            print("  MISMATCH outdoor HA render not numeric")
+    except Exception as exc:
+        print(f"  outdoor render error: {exc}")
+
+    temps: List[Optional[float]] = []
+    if settings is not None:
+        print(
+            f"# forecast {settings.entity} {settings.direction} "
+            f"{settings.strength} lookahead={settings.lookahead_h}"
+        )
+        try:
+            resp = client.call_service(
+                "weather",
+                "get_forecasts",
+                {"entity_id": settings.entity, "type": "hourly"},
+                write=False,
+                return_response=True,
+            )
+            payload = resp.get("service_response", resp) if isinstance(resp, dict) else {}
+            items = (
+                (payload.get(settings.entity) or {}).get("forecast")
+                if isinstance(payload, dict)
+                else []
+            ) or []
+            temps = []
+            for item in items:
+                try:
+                    temps.append(float(item.get("temperature")))
+                except (TypeError, ValueError):
+                    temps.append(None)
+            show = [t for t in temps[:12]]
+            print(f"  first12={show}")
+            fmin = forecast_fmin(temps, settings.lookahead_h)
+            print(f"  fmin_python={fmin}")
+            # Render fmin template with fc variable.
+            from lib.climate_profiles import _fmin_variable_template
+
+            fc_map = {settings.entity: {"forecast": items}}
+            try:
+                rendered = client.render_template(
+                    _fmin_variable_template(settings), {"fc": fc_map}
+                )
+                print(f"  fmin_ha={rendered}")
+                try:
+                    rend = None if rendered in ("None", "none", "") else float(rendered)
+                    if (fmin is None) != (rend is None) or (
+                        fmin is not None and rend is not None and abs(fmin - rend) > 0.05
+                    ):
+                        print("  MISMATCH fmin python vs HA render")
+                except ValueError:
+                    print("  MISMATCH fmin HA render not numeric")
+            except Exception as exc:
+                print(f"  fmin render error: {exc}")
+        except Exception as exc:
+            print(f"  forecast fetch error: {exc}")
+            fmin = None
+    else:
+        print("# forecast off")
+        fmin = None
+
+    mode_st = client.get_state("select.velair_mode")
+    mode = None if mode_st is None else mode_st.get("state")
+    print(f"# select.velair_mode={mode}")
+    specs = parse_climate_profiles(cfg)
+    print("# band decisions")
+    for spec in sorted(specs, key=lambda s: s.priority, reverse=True):
+        thr = _outdoor_thr(spec)
+        if thr is None:
+            continue
+        measured = eff is not None and eff <= thr
+        margin = 0.0 if settings is None else settings.margin_c
+        hit = fmin is not None and fmin <= thr + margin
+        early = measured or hit
+        only = hit if fmin is not None else measured
+        print(
+            f"  {spec.key} thr={thr}: measured={measured} forecast_hit={hit} "
+            f"early_only={early} forecast_only={only}"
+        )
+
+    if args.bias_days and args.bias_days > 0:
+        print(f"# bias last {args.bias_days} days")
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(days=int(args.bias_days))
+        weather_entity = (
+            settings.entity
+            if settings is not None
+            else str((auto.get("forecast") or {}).get("entity") or "weather.forecast_home")
+        )
+        try:
+            raw_w = client.history(
+                weather_entity, start.isoformat(), now.isoformat()
+            )
+            samples = parse_history(
+                raw_w, actual_attr="temperature", setpt_attr="temperature"
+            )
+            weather_pts = [
+                (s.when, float(s.actual))
+                for s in samples
+                if s.actual is not None
+            ]
+            print(f"  weather samples={len(weather_pts)}")
+            if len(weather_pts) < 100:
+                print("  WARNING: sample count below 100; bias is indicative")
+            for sensor in sensors:
+                try:
+                    rows = client.statistics(
+                        [sensor.entity],
+                        start.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        now.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        period="hour",
+                    ).get(sensor.entity) or []
+                except Exception:
+                    # outdoor may only have mean via sensor.outdoor_temperature
+                    rows = client.statistics(
+                        [sensor.entity],
+                        start.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        now.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        period="hour",
+                    ).get(sensor.entity) or []
+                bias = hourly_bias(weather_pts, rows, tz=zone)
+                print(f"  {sensor.entity} hourly bias (weather-sensor):")
+                for hour in sorted(bias):
+                    print(f"    {hour:02d}: {bias[hour]:+.2f} K")
+                print(
+                    f"    suggested_sun_bias_c={suggest_sun_bias(bias)}"
+                )
+        except Exception as exc:
+            print(f"  bias error: {exc}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI parser.
 
@@ -1581,6 +1809,17 @@ def build_parser() -> argparse.ArgumentParser:
     th.add_argument("--until", default=None, help="YYYY-MM-DD (default: today)")
     th.add_argument("--dry-run", action="store_true")
     th.set_defaults(func=cmd_thermal)
+
+    fc = sub.add_parser(
+        "forecast-check", help="Read-only forecast / outdoor decision check"
+    )
+    fc.add_argument(
+        "--bias-days",
+        type=int,
+        default=0,
+        help="If >0, print hourly weather-minus-sensor bias for N days",
+    )
+    fc.set_defaults(func=cmd_forecast_check)
 
     return p
 

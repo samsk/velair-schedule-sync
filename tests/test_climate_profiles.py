@@ -64,7 +64,8 @@ def cfg() -> ScheduleConfig:
     raw_cp = dict(loaded.raw.get("climate_profiles") or {})
     raw_cp.pop("enabled", None)
     autos = dict(loaded.automations)
-    autos.setdefault("season_select", dict(_SEASON_SELECT))
+    # Force the plain measured-only block so forecast/sun fixtures stay local.
+    autos["season_select"] = dict(_SEASON_SELECT)
     base = _with_profiles(loaded, raw_cp)
     return ScheduleConfig(
         path=base.path,
@@ -346,3 +347,111 @@ def test_schedule_yaml_validates(cfg: ScheduleConfig) -> None:
     findings = validate(cfg, strict=True)
     errors = [f for f in findings if f.severity == "error"]
     assert errors == [], "\n".join(f.format() for f in errors)
+
+
+def test_season_select_forecast_off_identical(cfg: ScheduleConfig) -> None:
+    """strength off matches no-forecast automation."""
+    auto = dict(cfg.automations["season_select"])
+    plain = season_select_automation(cfg, auto)
+    off = dict(auto)
+    off["forecast"] = {
+        "entity": "weather.forecast_home",
+        "direction": "early_only",
+        "strength": "off",
+        "strength_levels": {
+            "off": {"lookahead_h": 0, "margin_c": 0},
+            "medium": {"lookahead_h": 8, "margin_c": 1},
+        },
+    }
+    assert season_select_automation(cfg, off) == plain
+
+
+def test_season_select_forecast_early_only(cfg: ScheduleConfig) -> None:
+    """medium early_only adds get_forecasts and OR Cold condition."""
+    auto = dict(cfg.automations["season_select"])
+    auto["forecast"] = {
+        "entity": "weather.forecast_home",
+        "direction": "early_only",
+        "strength": "medium",
+        "strength_levels": {
+            "off": {"lookahead_h": 0, "margin_c": 0},
+            "medium": {"lookahead_h": 8, "margin_c": 1},
+        },
+    }
+    conf = season_select_automation(cfg, auto)
+    assert conf["actions"][0]["action"] == "weather.get_forecasts"
+    assert conf["actions"][0]["continue_on_error"] is True
+    assert conf["actions"][0]["target"]["entity_id"] == "weather.forecast_home"
+    fmin = conf["actions"][1]["variables"]["fmin"]
+    assert "[:8]" in fmin
+    assert "fc is defined" in fmin
+    choose = conf["actions"][2]["choose"]
+    cold = next(b for b in choose if b["sequence"][0]["data"]["option"] == "Cold")
+    assert len(cold["conditions"]) == 2
+    tmpl = cold["conditions"][1]["value_template"]
+    assert "cold_stable" in tmpl
+    assert "fmin is number" in tmpl
+    assert "<= -4.0" in tmpl
+    off = next(b for b in choose if b["sequence"][0]["data"]["option"] == "Off season")
+    assert all("fmin" not in str(c) for c in off["conditions"])
+
+
+def test_season_select_forecast_only(cfg: ScheduleConfig) -> None:
+    """forecast_only uses fmin with measured fallback."""
+    auto = dict(cfg.automations["season_select"])
+    auto["forecast"] = {
+        "entity": "weather.forecast_home",
+        "direction": "forecast_only",
+        "strength": "medium",
+        "strength_levels": {
+            "medium": {"lookahead_h": 8, "margin_c": 1},
+        },
+    }
+    conf = season_select_automation(cfg, auto)
+    cold = next(
+        b
+        for b in conf["actions"][2]["choose"]
+        if b["sequence"][0]["data"]["option"] == "Cold"
+    )
+    tmpl = cold["conditions"][1]["value_template"]
+    assert "if fmin is number else" in tmpl
+
+
+def test_season_select_sun_expr_in_stable(cfg: ScheduleConfig) -> None:
+    """Sun-exposed outdoor uses elevation correction in stable trigger."""
+    auto = dict(cfg.automations["season_select"])
+    auto["sun_entity"] = "sun.sun"
+    auto["outdoor_sensors"] = {
+        "sensor.outdoor_temperature": {
+            "sun_exposed": True,
+            "sun_bias_c": 3,
+            "sun_min_elevation_deg": 5,
+        }
+    }
+    conf = season_select_automation(cfg, auto)
+    stable = next(t for t in conf["triggers"] if t.get("id") == "cold_stable")
+    assert "state_attr('sun.sun', 'elevation')" in stable["value_template"]
+    assert "3.0" in stable["value_template"]
+
+
+def test_forecast_schema_errors(cfg: ScheduleConfig, tmp_path: Path) -> None:
+    """Bad forecast values fail config_schema."""
+    import copy
+
+    import yaml
+
+    from lib.config import load_config
+
+    data = copy.deepcopy(cfg.raw)
+    data["automations"]["season_select"]["forecast"] = {
+        "entity": "sensor.outdoor_temperature",
+        "direction": "both",
+        "strength": "medium",
+        "strength_levels": {"light": {"lookahead_h": 30, "margin_c": 4}},
+    }
+    path = tmp_path / "sched.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+    loaded = load_config(path)
+    text = "\n".join(f.format() for f in validate(loaded, strict=True))
+    assert "weather." in text
+    assert "direction" in text

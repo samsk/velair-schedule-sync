@@ -18,11 +18,17 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `season_select` sun-exposed / additional outdoor sensors (min of
+  corrected readings) and forecast-driven Cold entry/hold with named
+  strength levels; `make forecast` / `forecast-check` read-only decision
+  check (optional `--bias-days`).
 - `make thermal` / `collect.thermal`: read-only daily UA (W/K) and
   cool-down tau fit with derived storage C (kWh/K); schema, tests, and
   AGENTS tuning step. No schedule or control use yet.
 - SETUP / example schedule: configure `collect.thermal` on new houses when
   produced-heat, outdoor, and climate room temps are available.
+- `context.house.areas_m2` / `heated_m2` document per-circuit floor area for
+  reading thermal UA as W/m²K (SETUP + example).
 - `schedule.example.yaml` covers heating_curves (incl. `room_offset_k`),
   `history_metrics`, `compare`, `thermal`, Cold hold + Off season profiles,
   and automation `labels`.

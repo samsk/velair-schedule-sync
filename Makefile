@@ -10,7 +10,7 @@ RUN := $(COMPOSE) run --rm --volume $(ROOT):/app velair
 PYTEST := $(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair -m pytest
 ARGS ?=
 
-.PHONY: help build validate show compare test backup restore apply apply-yes collect thermal fixtures check ha-up ha-down test-ha
+.PHONY: help build validate show compare test backup restore apply apply-yes collect thermal forecast fixtures check ha-up ha-down test-ha
 
 help: ## list targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?##' $(MAKEFILE_LIST) | \
@@ -48,6 +48,9 @@ collect: ## pull stats into reviews (ARGS=--since YYYY-MM-DD)
 
 thermal: ## fit UA/tau (ARGS=--since YYYY-MM-DD [--until YYYY-MM-DD] [--dry-run])
 	$(RUN) thermal $(ARGS)
+
+forecast: ## read-only forecast/outdoor decision check (ARGS=[--bias-days N])
+	$(RUN) forecast-check $(ARGS)
 
 fixtures: ## run bad-fixture linter checks
 	$(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair tests/run_bad_fixtures.py

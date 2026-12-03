@@ -15,6 +15,13 @@ context:
     store: building mass
     aku_liters: 300
     aku_role: small high-temp buffer, charged at the end of low tariff
+    # Heated floor areas help read thermal UA (W/K) as W/m2K and design W/m2.
+    areas_m2:
+      climate.radiators: 80
+      climate.floor: 100
+      basement_unheated: 50
+    heated_m2: 180
+    note: heated = sum of heated circuits; unheated zones listed separately
   entity_roles:
     climate.buffer: small high-temp store, charged at the end of low tariff
     climate.radiators: living-space radiators
@@ -313,6 +320,24 @@ automations:
     alias: Velair season profile select
     heating_season: binary_sensor.heating_season
     outdoor: sensor.outdoor_temperature
+    sun_entity: sun.sun
+    outdoor_sensors:
+      sensor.outdoor_temperature:
+        sun_exposed: true
+        sun_bias_c: 4
+        sun_min_elevation_deg: 5
+        note: sunny side; reads warm at midday
+      # sensor.north_wall_temperature:
+      #   sun_exposed: false
+    forecast:
+      entity: weather.forecast_home
+      direction: early_only
+      strength: medium
+      strength_levels:
+        "off": {lookahead_h: 0, margin_c: 0}
+        light: {lookahead_h: 4, margin_c: 0}
+        medium: {lookahead_h: 8, margin_c: 1}
+        strong: {lookahead_h: 12, margin_c: 2}
     labels:
     - heating
   outdoor_gate:
