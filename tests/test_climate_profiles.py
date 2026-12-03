@@ -261,55 +261,36 @@ def test_choose_priority(cfg: ScheduleConfig) -> None:
     assert choose_mode(specs, heating_season="on", outdoor_c=5) == "Default"
 
 
-def test_season_select_always_evaluates(cfg: ScheduleConfig) -> None:
-    """One automation: season/outdoor/poll + cold_stable; choose falls to Default."""
+def test_season_select_copies_profile_sensor(cfg: ScheduleConfig) -> None:
+    """Picker mirrors sensor.velair_profile with no forecast variables."""
     auto = cfg.automations["season_select"]
     conf = season_select_automation(cfg, auto)
     triggers = conf["triggers"]
     assert conf["mode"] == "queued"
     assert any(
-        t.get("trigger") == "state" and t.get("entity_id") == auto["heating_season"]
-        for t in triggers
-    )
-    assert any(
         t.get("trigger") == "state"
-        and t.get("entity_id") == auto["outdoor"]
-        and t.get("id") == "outdoor"
+        and t.get("entity_id") == "sensor.velair_profile"
+        and t.get("id") == "profile"
         for t in triggers
     )
     assert any(
         t.get("trigger") == "time_pattern" and t.get("id") == "poll" for t in triggers
     )
-    stable = next(t for t in triggers if t.get("id") == "cold_stable")
-    assert stable["trigger"] == "template"
-    assert stable["for"]["minutes"] == 120
-    assert "<= -5" in stable["value_template"]
-    assert not any(t.get("trigger") == "numeric_state" for t in triggers)
-    assert not any(t.get("platform") == "homeassistant" for t in triggers)
-    assert not any(t.get("trigger") == "homeassistant" for t in triggers)
-    actions = conf["actions"][0]
-    assert actions["default"][0]["data"]["option"] == "Default"
-    options = [branch["sequence"][0]["data"]["option"] for branch in actions["choose"]]
-    assert options[0] == "Off season"
-    assert "Cold" in options
-    cold_branch = next(
-        b for b in actions["choose"] if b["sequence"][0]["data"]["option"] == "Cold"
-    )
-    gate = " ".join(
-        c.get("value_template", "")
-        for c in cold_branch["conditions"]
-        if c.get("condition") == "template"
-    )
-    assert "cold_stable" in gate
-    assert "select.velair_mode" in gate
+    assert not any(t.get("id") == "cold_stable" for t in triggers)
+    assert not any(t.get("id") == "outdoor" for t in triggers)
+    blob = str(conf["actions"])
+    assert "weather.get_forecasts" not in blob
+    assert "variables" not in blob
+    assert "select.velair_mode" in blob
+    assert "sensor.velair_profile" in blob
 
 
-def test_season_select_covers_second_outdoor_band(cfg: ScheduleConfig) -> None:
-    """Same automation gains a polar_stable trigger and Polar choose branch."""
+def test_colder_band_needs_higher_priority(cfg: ScheduleConfig) -> None:
+    """A colder outdoor band below Cold priority is rejected."""
     profiles = copy.deepcopy(cfg.climate_profiles)
     profiles["polar"] = {
         "mode": "Polar",
-        "priority": 60,
+        "priority": 40,
         "when": {
             "heating_season": "on",
             "outdoor_at_or_below_c": -20,
@@ -318,28 +299,8 @@ def test_season_select_covers_second_outdoor_band(cfg: ScheduleConfig) -> None:
         "zones": {"climate.hc1": {"temp": 15.5, "hvac_mode": "heat"}},
     }
     dual = _with_profiles(cfg, profiles)
-    conf = season_select_automation(dual, dual.automations["season_select"])
-    ids = {t.get("id") for t in conf["triggers"]}
-    assert {"outdoor", "poll", "cold_stable", "polar_stable"} <= ids
-    polar = next(t for t in conf["triggers"] if t.get("id") == "polar_stable")
-    assert polar["for"]["minutes"] == 60
-    assert "<= -20" in polar["value_template"]
-    options = [
-        b["sequence"][0]["data"]["option"] for b in conf["actions"][0]["choose"]
-    ]
-    assert options == ["Off season", "Polar", "Cold"]
-    cold_branch = next(
-        b
-        for b in conf["actions"][0]["choose"]
-        if b["sequence"][0]["data"]["option"] == "Cold"
-    )
-    gate = " ".join(
-        c.get("value_template", "")
-        for c in cold_branch["conditions"]
-        if c.get("condition") == "template"
-    )
-    assert "polar_stable" in gate
-    assert "Polar" in gate
+    msgs = schema_findings(dual)
+    assert any("colder band needs priority" in m for m in msgs)
 
 
 def test_schedule_yaml_validates(cfg: ScheduleConfig) -> None:
@@ -349,27 +310,12 @@ def test_schedule_yaml_validates(cfg: ScheduleConfig) -> None:
     assert errors == [], "\n".join(f.format() for f in errors)
 
 
-def test_season_select_forecast_off_identical(cfg: ScheduleConfig) -> None:
-    """strength off matches no-forecast automation."""
+def test_season_select_ignores_forecast_block(cfg: ScheduleConfig) -> None:
+    """Forecast yaml stays for notes; picker shape is unchanged."""
     auto = dict(cfg.automations["season_select"])
     plain = season_select_automation(cfg, auto)
-    off = dict(auto)
-    off["forecast"] = {
-        "entity": "weather.forecast_home",
-        "direction": "early_only",
-        "strength": "off",
-        "strength_levels": {
-            "off": {"lookahead_h": 0, "margin_c": 0},
-            "medium": {"lookahead_h": 8, "margin_c": 1},
-        },
-    }
-    assert season_select_automation(cfg, off) == plain
-
-
-def test_season_select_forecast_early_only(cfg: ScheduleConfig) -> None:
-    """medium early_only adds get_forecasts and OR Cold condition."""
-    auto = dict(cfg.automations["season_select"])
-    auto["forecast"] = {
+    with_fc = dict(auto)
+    with_fc["forecast"] = {
         "entity": "weather.forecast_home",
         "direction": "early_only",
         "strength": "medium",
@@ -378,60 +324,8 @@ def test_season_select_forecast_early_only(cfg: ScheduleConfig) -> None:
             "medium": {"lookahead_h": 8, "margin_c": 1},
         },
     }
-    conf = season_select_automation(cfg, auto)
-    assert conf["actions"][0]["action"] == "weather.get_forecasts"
-    assert conf["actions"][0]["continue_on_error"] is True
-    assert conf["actions"][0]["target"]["entity_id"] == "weather.forecast_home"
-    fmin = conf["actions"][1]["variables"]["fmin"]
-    assert "[:8]" in fmin
-    assert "fc is defined" in fmin
-    choose = conf["actions"][2]["choose"]
-    cold = next(b for b in choose if b["sequence"][0]["data"]["option"] == "Cold")
-    assert len(cold["conditions"]) == 2
-    tmpl = cold["conditions"][1]["value_template"]
-    assert "cold_stable" in tmpl
-    assert "fmin is number" in tmpl
-    assert "<= -4.0" in tmpl
-    off = next(b for b in choose if b["sequence"][0]["data"]["option"] == "Off season")
-    assert all("fmin" not in str(c) for c in off["conditions"])
-
-
-def test_season_select_forecast_only(cfg: ScheduleConfig) -> None:
-    """forecast_only uses fmin with measured fallback."""
-    auto = dict(cfg.automations["season_select"])
-    auto["forecast"] = {
-        "entity": "weather.forecast_home",
-        "direction": "forecast_only",
-        "strength": "medium",
-        "strength_levels": {
-            "medium": {"lookahead_h": 8, "margin_c": 1},
-        },
-    }
-    conf = season_select_automation(cfg, auto)
-    cold = next(
-        b
-        for b in conf["actions"][2]["choose"]
-        if b["sequence"][0]["data"]["option"] == "Cold"
-    )
-    tmpl = cold["conditions"][1]["value_template"]
-    assert "if fmin is number else" in tmpl
-
-
-def test_season_select_sun_expr_in_stable(cfg: ScheduleConfig) -> None:
-    """Sun-exposed outdoor uses elevation correction in stable trigger."""
-    auto = dict(cfg.automations["season_select"])
-    auto["sun_entity"] = "sun.sun"
-    auto["outdoor_sensors"] = {
-        "sensor.outdoor_temperature": {
-            "sun_exposed": True,
-            "sun_bias_c": 3,
-            "sun_min_elevation_deg": 5,
-        }
-    }
-    conf = season_select_automation(cfg, auto)
-    stable = next(t for t in conf["triggers"] if t.get("id") == "cold_stable")
-    assert "state_attr('sun.sun', 'elevation')" in stable["value_template"]
-    assert "3.0" in stable["value_template"]
+    assert season_select_automation(cfg, with_fc) == plain
+    assert "weather.get_forecasts" not in str(plain)
 
 
 def test_forecast_schema_errors(cfg: ScheduleConfig, tmp_path: Path) -> None:

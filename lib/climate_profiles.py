@@ -198,6 +198,26 @@ def schema_findings(cfg: ScheduleConfig) -> List[str]:
                     errs.append(f"climate_profiles.{spec.key}: unknown entity {key}")
                 if not expand_schedule_key(cfg, key):
                     errs.append(f"climate_profiles.{spec.key}: empty expand {key}")
+    outdoor = [s for s in specs if s.when.get("outdoor_at_or_below_c") is not None]
+    seen_thr: Dict[float, str] = {}
+    for spec in outdoor:
+        thr = float(spec.when["outdoor_at_or_below_c"])
+        if thr in seen_thr:
+            errs.append(
+                f"climate_profiles: duplicate outdoor_at_or_below_c {thr}"
+            )
+        seen_thr[thr] = spec.key
+    for colder in outdoor:
+        thr = float(colder.when["outdoor_at_or_below_c"])
+        for warmer in outdoor:
+            wthr = float(warmer.when["outdoor_at_or_below_c"])
+            if thr >= wthr:
+                continue
+            if colder.priority <= warmer.priority:
+                errs.append(
+                    f"climate_profiles.{colder.key}: colder band needs "
+                    f"priority above {warmer.key}"
+                )
     return errs
 
 
@@ -986,13 +1006,10 @@ def _band_condition_template(
 def season_select_automation(
     cfg: ScheduleConfig, auto: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Build season_select automation for every climate_profiles mode.
+    """Build season_select that copies sensor.velair_profile to Velair mode.
 
-    Always re-evaluates (season/outdoor/poll) and pick by priority. Each
-    outdoor band waits its own for_minutes via a {key}_stable template
-    trigger before first entry; warmer step-down skips a new wait.
-    Optional outdoor_sensors and forecast blocks adjust the outdoor
-    expression and Cold choose conditions.
+    When helpers.profile_sensor exists, the automation only mirrors that
+    enum. Band and season math live on managed template helpers.
 
     Args:
         cfg: Config.
@@ -1000,23 +1017,18 @@ def season_select_automation(
     Returns:
         HA automation mapping.
     """
-    specs = parse_climate_profiles(cfg)
-    season = str(auto["heating_season"])
-    outdoor_specs = [s for s in specs if _outdoor_thr(s) is not None]
-    out_expr = outdoor_expr(auto)
-    outdoor_entity = outdoor_trigger_entity(auto)
-    settings = forecast_settings(auto)
+    from .helpers import parse_helpers
 
+    helpers = parse_helpers(cfg)
+    profile_sensor = (
+        helpers.profile_sensor if helpers is not None else "sensor.velair_profile"
+    )
+    mode_entity = "select.velair_mode"
     triggers: List[Dict[str, Any]] = [
         {
             "trigger": "state",
-            "entity_id": season,
-            "for": {"hours": 0, "minutes": 1, "seconds": 0},
-        },
-        {
-            "trigger": "state",
-            "entity_id": outdoor_entity,
-            "id": "outdoor",
+            "entity_id": profile_sensor,
+            "id": "profile",
         },
         {
             "trigger": "time_pattern",
@@ -1024,107 +1036,43 @@ def season_select_automation(
             "id": "poll",
         },
     ]
-    for spec in outdoor_specs:
-        thr = _outdoor_thr(spec)
-        assert thr is not None
-        triggers.append(
-            {
-                "trigger": "template",
-                "id": _stable_trigger_id(spec),
-                "value_template": (
-                    "{{ " + out_expr + " <= " + _fmt_num(thr) + " }}"
-                ),
-                "for": {
-                    "hours": 0,
-                    "minutes": int(spec.for_minutes),
-                    "seconds": 0,
-                },
-            }
-        )
-
-    choose: List[Dict[str, Any]] = []
-    for spec in sorted(specs, key=lambda s: s.priority, reverse=True):
-        conditions: List[Dict[str, Any]] = [
-            {
-                "condition": "state",
-                "entity_id": season,
-                "state": str(spec.when["heating_season"]),
-            }
-        ]
-        thr = _outdoor_thr(spec)
-        if thr is not None:
-            gate = _duration_gate_expr(spec, outdoor_specs)
-            if settings is None:
-                conditions.append(
-                    {
-                        "condition": "template",
-                        "value_template": (
-                            "{{ " + out_expr + " <= " + _fmt_num(thr) + " }}"
-                        ),
-                    }
-                )
-                conditions.append(
-                    {
-                        "condition": "template",
-                        "value_template": "{{ " + gate + " }}",
-                    }
-                )
-            else:
-                conditions.append(
-                    {
-                        "condition": "template",
-                        "value_template": _band_condition_template(
-                            outdoor_expr_text=out_expr,
-                            thr=thr,
-                            gate_expr=gate,
-                            settings=settings,
-                        ),
-                    }
-                )
-        choose.append(
-            {
-                "conditions": conditions,
-                "sequence": [
-                    {
-                        "action": "select.select_option",
-                        "target": {"entity_id": "select.velair_mode"},
-                        "data": {"option": spec.mode},
-                    }
-                ],
-            }
-        )
-
-    actions: List[Dict[str, Any]] = []
-    if settings is not None:
-        actions.append(
-            {
-                "action": "weather.get_forecasts",
-                "data": {"type": "hourly"},
-                "target": {"entity_id": settings.entity},
-                "response_variable": "fc",
-                "continue_on_error": True,
-            }
-        )
-        actions.append(
-            {
-                "variables": {
-                    "fmin": _fmin_variable_template(settings),
-                }
-            }
-        )
-    actions.append(
+    actions: List[Dict[str, Any]] = [
         {
-            "choose": choose,
-            "default": [
+            "choose": [
                 {
-                    "action": "select.select_option",
-                    "target": {"entity_id": "select.velair_mode"},
-                    "data": {"option": "Default"},
+                    "conditions": [
+                        {
+                            "condition": "template",
+                            "value_template": (
+                                "{{ states('"
+                                + profile_sensor.replace("\\", "\\\\").replace(
+                                    "'", "\\'"
+                                )
+                                + "') not in "
+                                "['unknown', 'unavailable', 'none', ''] }}"
+                            ),
+                        }
+                    ],
+                    "sequence": [
+                        {
+                            "action": "select.select_option",
+                            "target": {"entity_id": mode_entity},
+                            "data": {
+                                "option": (
+                                    "{{ states('"
+                                    + profile_sensor.replace("\\", "\\\\").replace(
+                                        "'", "\\'"
+                                    )
+                                    + "') }}"
+                                )
+                            },
+                        }
+                    ],
                 }
             ],
+            "default": [],
         }
-    )
-
+    ]
     return {
         "id": str(auto.get("id") or SEASON_SELECT_ID),
         "alias": auto.get("alias") or "Velair season profile select",

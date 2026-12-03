@@ -1,3 +1,1 @@
-PyYAML==6.0.3
-websockets==15.0.1
-pytest==8.4.2
+# Runtime needs no pip packages. Pure-Python yaml/ is vendored in-tree.

@@ -940,6 +940,7 @@ def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
     )
     from .collect import check_collect
     from .config import check_heating_curves, climate_entities
+    from .helpers import helpers_schema_findings
 
     out: List[Finding] = []
     for msg in check_collect(
@@ -956,6 +957,10 @@ def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
     for msg in schema_findings(cfg):
         out.append(
             Finding("builtin", "config_schema", "error", "climate_profiles", "-", msg)
+        )
+    for msg in helpers_schema_findings(cfg):
+        out.append(
+            Finding("builtin", "config_schema", "error", "helpers", "-", msg)
         )
     for name, auto in (cfg.automations or {}).items():
         if not isinstance(auto, dict):

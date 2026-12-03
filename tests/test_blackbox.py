@@ -318,13 +318,14 @@ def test_apply_climate_profiles_without_activate(
     assert "climate.hc1" not in fake_ha.state.profiles["cold"]["zones"]
     assert "climate.heating_eh1" in fake_ha.state.profiles["cold"]["zones"]
     season = fake_ha.state.automations["velair_season_select"]
-    assert any(t.get("id") == "cold_stable" for t in season["triggers"])
+    assert any(t.get("id") == "profile" for t in season["triggers"])
     assert any(t.get("id") == "poll" for t in season["triggers"])
     assert any(
-        t.get("trigger") == "state" and t.get("id") == "outdoor"
+        t.get("trigger") == "state" and t.get("entity_id") == "sensor.velair_profile"
         for t in season["triggers"]
     )
-    assert not any(t.get("trigger") == "numeric_state" for t in season["triggers"])
+    assert not any(t.get("id") == "cold_stable" for t in season["triggers"])
+    assert "weather.get_forecasts" not in str(season.get("actions"))
     assert season.get("mode") == "queued"
     season_eid = next(
         eid

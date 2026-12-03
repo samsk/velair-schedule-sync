@@ -50,8 +50,13 @@ Import or list:
   in the recorder (retention often ~10–20 days).
 - **Outdoor sensors**: list `sensor.*` with `device_class: temperature`
   (and outdoor/outside/garden/terrace/north/south/wall in the name or area).
-  Check `sun.sun` exists. List `weather.*` entities and whether hourly
-  forecast is supported (`supported_features` includes hourly).
+  List Forecast.Solar entities whose friendly name ends with
+  "Estimated power production - now" (`sensor.power_production_now`,
+  `_2`, `_3`, …) and note which plane each name describes (e.g. JV, SZ).
+  List `weather.*` entities and whether hourly forecast is supported
+  (`supported_features` includes hourly). Also look for a daily forecast
+  list sensor such as `sensor.legacy_forecasts` (attributes.forecast with
+  `templow` / `temperature`).
 - **Tariff signal**: a tariff sensor or switch (HT/LT state) if present.
  Its history shows the real LT/HT clocks.
 - **Recent history** (7–14 days): setpoints, room temps, outdoor temp,
@@ -150,11 +155,25 @@ For each climate entity:
 - Which sensors are trusted for energy, COP, outdoor temp?
 - Outdoor air sensors: which entity, which wall/side, in direct sun, near a
   wall or heat source, height? Is there a shaded (north) second sensor?
-  Which one should drive Cold? If sun-exposed, propose `sun_bias_c` from
-  `make forecast ARGS='--bias-days 12'` and confirm with the user; write
-  `automations.season_select.outdoor_sensors` + `sun_entity`.
-- Weather forecast entity for Cold entry/hold (`weather.*` with hourly
-  forecast)? Strength off/light/medium/strong (default medium, early_only)?
+  Which one should drive Cold?
+- If the outdoor sensor is sun-exposed and a Forecast.Solar "power now"
+  entity faces the same way: store it under `helpers.outdoor` with
+  `bias_c` (often ~4 K) and `min_w` about 10% of that plane's modules
+  power. Do not use `sun.sun` for the bias gate.
+- If no matching Forecast.Solar plane exists: ask orientation (N, NE, E,
+  SE, S, SW, W, NW), wall vs roof, and roof tilt if known. Record that in
+  `design_notes`, leave bias off, and tell the user how to add the
+  forecast (Settings → Devices and services → Add integration →
+  Forecast.Solar; house lat/lon; declination 90 for a vertical wall or the
+  roof pitch; azimuth 0 north / 90 east / 180 south / 270 west, so
+  southeast is 135; modules power = that face's watt-peak, or 1000 W if
+  the plane is only for this sensor). After it appears, the entity to use
+  is "Estimated power production - now"; set `min_w` to about 10% of the
+  modules power just entered. Do not create the Forecast.Solar entry from
+  this tool.
+- Daily forecast list for season helpers (`sensor.legacy_forecasts` or
+  equivalent with `templow` / `temperature`)? Heating-season style
+  thresholds go under `helpers.seasons`.
 - Comfort reference indoor temperature for thermal fit when room history is
   missing (default ~21 °C)? Which climates best represent the main envelope
   (`collect.thermal.rooms`) vs cool-down per circuit (`tau_rooms`)?
@@ -185,9 +204,9 @@ For each climate entity:
   note the gap in `design_notes`. If the primary outdoor sensor is
   sun-exposed and a shade sensor exists, prefer the shade sensor for
   `collect.thermal.outdoor_metric`.
-- `automations.season_select.outdoor_sensors` / `sun_entity` when outdoor
-  sensors are known; `forecast` when a weather entity with hourly forecast
-  exists (default early_only, medium).
+- `helpers` for season binaries, outdoor bias (Forecast.Solar power-now
+  gate), outdoor bands, and `sensor.velair_profile`. `season_select`
+  copies that enum onto `select.velair_mode`.
 
 ## Step 4: Verify and hand over
 

@@ -169,7 +169,7 @@ Start a new house from `schedule.example.yaml`.
   `reference_indoor_c`, `min_days`, `min_cooldown_hours`. Read-only fit
   of UA (W/K) and cool-down tau; not used for control yet.
 - `scheduler` — optional `{status_sensor, paused_state}` for `test`.
-- `groups`, `profiles`, `climate_profiles`, `automations`,
+- `groups`, `profiles`, `climate_profiles`, `helpers`, `automations`,
   `legacy_disable`, `backup`.
 - `profiles` — apply-time overlay into Default (`apply --profile`). Not a
   live Velair seasonal profile.
@@ -177,7 +177,15 @@ Start a new house from `schedule.example.yaml`.
   Each entry has `mode`, unique `priority`, and `when`. Hold form uses
   `zones` (all-day temp). Offset form uses `from: default`, `offset_c`
   (negative), and `entities`. Exactly one profile has
-  `when.heating_season: off` and must hold the highest priority.
+  `when.heating_season: off` and must hold the highest priority. A colder
+  outdoor band needs a higher priority than every warmer outdoor band.
+- `helpers` — managed template sensors for seasons and profile selection.
+  `forecast_sensor` (daily highs/lows, usually `sensor.legacy_forecasts`),
+  season binaries, `outdoor` (bias while a Forecast.Solar power-now sensor
+  is above `min_w`), `bands` (one `binary_sensor.velair_band_<key>` per
+  outdoor climate profile from today/tomorrow lows plus live outdoor), and
+  `sensor.velair_profile` enum. Apply labels every helper `managed` and
+  `velair-sync`.
 - `automations.<name>` — required `type`:
   - `outdoor_gate`: `entity`, `outdoor_sensor`, `min_outdoor_c`
     (optional `id`, `fallback_script`, `alias`, `labels`)
@@ -185,14 +193,9 @@ Start a new house from `schedule.example.yaml`.
     list; optional `entity` + `temp_sensor` + `below_c`, `alias`,
     `labels`)
    - `season_select`: `id: velair_season_select`, `heating_season`,
-     `outdoor`. Optional `sun_entity`, `outdoor_sensors` (per-sensor
-     `sun_exposed` / `sun_bias_c` / `sun_min_elevation_deg`; effective
-     outdoor is the min of corrected readings), and `forecast`
-     (`entity`, `direction` early_only|forecast_only, `strength`,
-     `strength_levels`). One automation over all `climate_profiles`;
-     always re-evaluates and choose picks mode by priority with each
-     band's `for_minutes`; never activates profiles from `apply` itself.
-     `strength: off` (or no forecast block) equals measured-only today.
+     `outdoor`. Copies `helpers.profile_sensor` onto `select.velair_mode`.
+     Optional `forecast` stays for notes / `make forecast` and no longer
+     chooses the mode. Never activates profiles from `apply` itself.
    - Every managed automation always gets labels `managed` and
      `velair-sync` (plus any yaml `labels`).
 - `reviews` — append-only log, written by `collect` or by the agent.
@@ -217,12 +220,12 @@ Start a new house from `schedule.example.yaml`.
   restore a profile. `apply --profile Summer` skips climate_profiles.
 - Never run `apply-yes` unless asked in that turn. Record active profile,
   thresholds, priority, period, and result in `reviews` / `data_used`.
-- Forecast entry/hold (`automations.season_select.forecast`) starts Cold
-  earlier and keeps it through short warm-ups when the hourly forecast is
-  still cold. Sun-exposed outdoor sensors need `sun_bias_c`; tune with
-  `make forecast ARGS='--bias-days 12'`. Check Cold is active at LT start
-  on forecast-cold nights. Strength presets are assumptions; retune from
-  repeated reviews.
+- Outdoor bands follow daily forecast lows on `helpers.forecast_sensor`
+  plus corrected live outdoor (`helpers.outdoor`). A mild afternoon does
+  not clear a band while that day's low is still at or below the threshold.
+  Sun-exposed outdoor sensors use a Forecast.Solar "Estimated power
+  production - now" gate on the same face (not `sun.sun`); see SETUP.md.
+  Check `sensor.velair_profile` / Cold at LT start on forecast-cold nights.
 
 ## Schedule nodes
 
@@ -281,22 +284,31 @@ Start a new house from `schedule.example.yaml`.
 
 ## Commands
 
-All commands run in docker via `make` (`docker compose`).
+Prefer the zipapp (or `python sync.py` in a source checkout):
+
+```
+python velair-schedule-sync.py validate --strict
+python velair-schedule-sync.py show --entity climate.hc1 --day mon
+python velair-schedule-sync.py show --climate-profile cold --entity climate.hc2 --day mon
+python velair-schedule-sync.py compare --entity climate.hc2 --day sat --date 2026-11-21
+python velair-schedule-sync.py test
+python velair-schedule-sync.py collect --since <date> --dry-run
+python velair-schedule-sync.py collect --since <date>
+python velair-schedule-sync.py thermal --since <date> --dry-run
+python velair-schedule-sync.py forecast-check [--bias-days 12]
+python velair-schedule-sync.py apply
+python velair-schedule-sync.py apply --yes
+python velair-schedule-sync.py restore backups/<file>.yaml
+python velair-schedule-sync.py mcp
+```
+
+`make` is only the maintainer Docker wrapper (`docker compose`):
 
 ```
 make validate ARGS='--strict'
-make show ARGS='--entity climate.hc1 --day mon'
-make show ARGS='--climate-profile cold --entity climate.hc2 --day mon'
-make compare ARGS='--entity climate.hc2 --day sat --date 2026-11-21'
-make check                          # offline pytest + fake HA
-make test                           # HA connection, read-only
-make collect ARGS='--since <date> --dry-run'
-make collect ARGS='--since <date>'  # appends a review
-make thermal ARGS='--since <date> --dry-run'  # UA/tau fit, no writes
-make forecast ARGS='[--bias-days 12]'  # outdoor+forecast decision, read-only
-make apply                          # dry-run diff, 0 writes
-make apply-yes                      # only when asked; writes a backup
-make restore ARGS='backups/<file>.yaml'
+make check
+make apply
+make apply-yes
 ```
 
 Connection comes from `.env` (`HA_URL`, `HA_TOKEN`) or `--url`/`--token`.

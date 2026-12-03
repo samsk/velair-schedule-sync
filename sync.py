@@ -8,7 +8,7 @@ import copy
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import yaml
 
@@ -23,6 +23,7 @@ from lib.collect import (
 from lib.config import ScheduleConfig, climate_entities, load_config, save_config
 from lib.ha import HaClient, load_connection
 from lib.lint import exit_code, validate
+from lib.paths import app_dir
 from lib.resolve import (
     format_nodes,
     nodes_to_cs_payload,
@@ -32,8 +33,22 @@ from lib.resolve import (
 )
 from lib.timeutil import DAYS, expand_days
 
-ROOT = Path(__file__).resolve().parent
-DEFAULT_CONFIG = ROOT / "schedule.yaml"
+def root() -> Path:
+    """House directory beside the script or zipapp.
+
+    Returns:
+        App directory path.
+    """
+    return app_dir()
+
+
+def default_config() -> Path:
+    """Default schedule.yaml path.
+
+    Returns:
+        Path to schedule.yaml.
+    """
+    return root() / "schedule.yaml"
 REQUIRED_SERVICES = [
     ("climate_scheduler", "get_schedule"),
     ("climate_scheduler", "set_schedule"),
@@ -96,7 +111,7 @@ def _cfg(path: Optional[str]) -> ScheduleConfig:
     Returns:
         ScheduleConfig.
     """
-    return load_config(Path(path) if path else DEFAULT_CONFIG)
+    return load_config(Path(path) if path else default_config())
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -108,7 +123,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         Exit code.
     """
     cfg = _cfg(args.config)
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
     info = client.get_config()
     print(f"HA version: {info.get('version') or info}")
@@ -267,15 +282,15 @@ def cmd_backup(args: argparse.Namespace) -> int:
         Exit code.
     """
     cfg = _cfg(args.config)
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
     snap = _backup_payload(cfg, client)
-    backups = ROOT / "backups"
+    backups = root() / "backups"
     backups.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = backups / f"{stamp}.yaml"
     path.write_text(yaml.safe_dump(snap, sort_keys=False))
-    cfg.raw.setdefault("backup", {})["last"] = str(path.relative_to(ROOT))
+    cfg.raw.setdefault("backup", {})["last"] = str(path.relative_to(root()))
     save_config(cfg)
     print(f"backup written: {path}")
     print("0 writes")
@@ -293,10 +308,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
     cfg = _cfg(args.config)
     path = Path(args.file)
     if not path.is_absolute():
-        path = ROOT / path
+        path = root() / path
     snap = yaml.safe_load(path.read_text())
     dry = not args.yes
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = not dry
 
     for sw, st in (snap.get("legacy_switches") or {}).items():
@@ -652,6 +667,7 @@ def _apply_velair(
         if code != 0:
             return code
 
+    _apply_helpers(cfg, client, dry)
     _apply_automations(cfg, client, dry)
     for sw in cfg.legacy_disable:
         st = client.get_state(sw)
@@ -756,19 +772,19 @@ def cmd_apply(args: argparse.Namespace) -> int:
         print("NOTE: --profile skips climate_profiles push")
 
     dry = not args.yes
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = not dry
 
     if args.yes:
         # backup first
         snap = _backup_payload(cfg, client)
-        backups = ROOT / "backups"
+        backups = root() / "backups"
         backups.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = backups / f"{stamp}.yaml"
         # temporary allow reads only already; backup uses write=False
         path.write_text(yaml.safe_dump(snap, sort_keys=False))
-        rel = str(path.relative_to(ROOT))
+        rel = str(path.relative_to(root()))
         _note_backup(cfg, rel)
         print(f"backup: {path}")
 
@@ -828,6 +844,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         if step is not None and not key.startswith("group:"):
             print(f"{key}: temp_step={step} (snap only; no settable helper found)")
 
+    _apply_helpers(cfg, client, dry)
     _apply_automations(cfg, client, dry)
 
     for sw in cfg.legacy_disable:
@@ -1100,6 +1117,224 @@ def _apply_time_switch(
         _apply_automation_labels(client, str(aid), auto, dry=True)
 
 
+def _suggested_from_schema(schema: Any) -> Dict[str, Any]:
+    """Pull suggested_value fields from an options-flow schema.
+
+    Args:
+        schema: data_schema list from HA.
+    Returns:
+        Name -> suggested value, including nested additional_options.
+    """
+    out: Dict[str, Any] = {}
+    if not isinstance(schema, list):
+        return out
+    for item in schema:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        desc = item.get("description") or {}
+        if name and "suggested_value" in desc:
+            out[str(name)] = desc["suggested_value"]
+        nested = item.get("schema")
+        if name and isinstance(nested, list):
+            child: Dict[str, Any] = {}
+            for sub in nested:
+                if not isinstance(sub, dict):
+                    continue
+                sn = sub.get("name")
+                sd = sub.get("description") or {}
+                if sn and "suggested_value" in sd:
+                    child[str(sn)] = sd["suggested_value"]
+            if child:
+                out[str(name)] = child
+    return out
+
+
+def _template_user_input(spec: Any, *, include_name: bool) -> Dict[str, Any]:
+    """Build template helper form input.
+
+    Args:
+        spec: TemplateHelperSpec.
+        include_name: True on create (name is config-only).
+    Returns:
+        user_input mapping.
+    """
+    data: Dict[str, Any] = {"state": spec.state}
+    if include_name:
+        data["name"] = spec.name
+    if spec.device_class:
+        data["device_class"] = spec.device_class
+    if spec.unit:
+        data["unit_of_measurement"] = spec.unit
+    extra: Dict[str, Any] = {}
+    if spec.delay_on:
+        extra["delay_on"] = spec.delay_on
+    if spec.delay_off:
+        extra["delay_off"] = spec.delay_off
+    if extra:
+        data["additional_options"] = extra
+    return data
+
+
+def _apply_entity_labels(
+    client: HaClient,
+    entity_id: str,
+    extra: Sequence[Any],
+    dry: bool,
+) -> None:
+    """Union managed labels onto any entity.
+
+    Args:
+        client: HA client.
+        entity_id: Entity id.
+        extra: Extra label specs.
+        dry: Dry-run flag.
+    """
+    wanted_specs: List[Any] = [*MANAGED_AUTOMATION_LABELS, *list(extra)]
+    existing: List[str] = []
+    try:
+        existing = client.get_entity_labels(entity_id)
+    except Exception:
+        existing = []
+    if dry:
+        print(f"labels {entity_id} existing={existing} add={wanted_specs}")
+        return
+    if client.get_entity_registry(entity_id) is None:
+        print(f"labels {entity_id}: entity not found yet")
+        return
+    known = {str(e.get("label_id")): e for e in client.list_labels()}
+    resolved = list(existing)
+    for spec in wanted_specs:
+        lid = _ensure_label_id(client, spec, known)
+        if lid not in resolved:
+            resolved.append(lid)
+    print(f"labels {entity_id} -> {resolved}")
+    client.set_entity_labels(entity_id, resolved)
+
+
+def _apply_one_template_helper(
+    client: HaClient, spec: Any, dry: bool
+) -> None:
+    """Create or update one template helper.
+
+    Args:
+        client: HA client.
+        spec: TemplateHelperSpec.
+        dry: Dry-run flag.
+    """
+    reg = client.get_entity_registry(spec.entity_id)
+    entry_id = str((reg or {}).get("config_entry_id") or "") if reg else ""
+    platform = str((reg or {}).get("platform") or "") if reg else ""
+
+    if reg and platform == "template" and entry_id:
+        flow = client.start_options_flow(entry_id, write=False)
+        fid = str(flow.get("flow_id") or "")
+        current = _suggested_from_schema(flow.get("data_schema"))
+        cur_state = str(current.get("state") or "")
+        changed = cur_state.strip() != str(spec.state).strip()
+        print(f"helper {spec.entity_id}: {'update' if changed else 'unchanged'}")
+        if cur_state and cur_state.strip() != str(spec.state).strip():
+            print(f"  state was: {cur_state[:120]}")
+            print(f"  state now: {str(spec.state)[:120]}")
+        if dry:
+            if fid:
+                try:
+                    client.abort_options_flow(fid)
+                except Exception:
+                    pass
+            _apply_entity_labels(client, spec.entity_id, spec.labels, dry=True)
+            return
+        if fid:
+            try:
+                client.abort_options_flow(fid)
+            except Exception:
+                pass
+        if changed:
+            flow = client.start_options_flow(entry_id, write=True)
+            fid = str(flow.get("flow_id") or "")
+            payload = _template_user_input(spec, include_name=False)
+            # Keep existing device_class / additional when unset in spec.
+            if "device_class" not in payload and current.get("device_class"):
+                payload["device_class"] = current["device_class"]
+            if "additional_options" not in payload and isinstance(
+                current.get("additional_options"), dict
+            ):
+                payload["additional_options"] = current["additional_options"]
+            result = client.continue_options_flow(fid, payload, write=True)
+            if result.get("type") not in ("create_entry", "abort"):
+                print(f"helper {spec.entity_id}: unexpected {result.get('type')}")
+        _apply_entity_labels(client, spec.entity_id, spec.labels, dry=False)
+        return
+
+    print(f"helper {spec.entity_id}: create ({spec.domain})")
+    if dry:
+        print(f"  state: {str(spec.state)[:160]}")
+        _apply_entity_labels(client, spec.entity_id, spec.labels, dry=True)
+        return
+    flow = client.start_config_flow("template", write=True)
+    fid = str(flow.get("flow_id") or "")
+    try:
+        step = client.continue_config_flow(
+            fid, {"next_step_id": spec.domain}, write=True
+        )
+        fid = str(step.get("flow_id") or fid)
+        result = client.continue_config_flow(
+            fid, _template_user_input(spec, include_name=True), write=True
+        )
+        if result.get("type") != "create_entry":
+            print(f"helper {spec.entity_id}: create result {result.get('type')}")
+    except Exception as exc:
+        if fid:
+            try:
+                client.abort_config_flow(fid)
+            except Exception:
+                pass
+        raise RuntimeError(f"helper {spec.entity_id}: create failed: {exc}") from exc
+
+    # Template create picks its own entity_id from the name; rename if needed.
+    created_eid = spec.entity_id
+    st = client.get_state(spec.entity_id)
+    if st is None:
+        # Look up by friendly name / newest matching domain.
+        states = client.get("/api/states")
+        if isinstance(states, list):
+            for row in states:
+                if not isinstance(row, dict):
+                    continue
+                eid = str(row.get("entity_id") or "")
+                if not eid.startswith(f"{spec.domain}."):
+                    continue
+                attrs = row.get("attributes") or {}
+                if str(attrs.get("friendly_name") or "") == spec.name:
+                    created_eid = eid
+                    break
+        if created_eid != spec.entity_id:
+            print(
+                f"helper created as {created_eid}; wanted {spec.entity_id} "
+                "(rename in HA entity registry if needed)"
+            )
+            created_eid = created_eid
+    _apply_entity_labels(client, created_eid, spec.labels, dry=False)
+
+
+def _apply_helpers(cfg: ScheduleConfig, client: HaClient, dry: bool) -> None:
+    """Upsert managed template helpers before season_select.
+
+    Args:
+        cfg: Config.
+        client: HA client.
+        dry: Dry-run flag.
+    """
+    from lib.helpers import build_template_helpers
+
+    specs = build_template_helpers(cfg)
+    if not specs:
+        return
+    print(f"## helpers ({len(specs)})")
+    for spec in specs:
+        _apply_one_template_helper(client, spec, dry)
+
+
 def _apply_season_select(
     cfg: ScheduleConfig,
     name: str,
@@ -1121,32 +1356,18 @@ def _apply_season_select(
         SEASON_SELECT_ID,
         season_select_automation,
     )
+    from lib.helpers import parse_helpers
 
     aid = str(auto.get("id") or SEASON_SELECT_ID)
     if aid in PROTECTED_AUTOMATION_IDS:
         raise RuntimeError(f"automations.{name}: refuses protected id {aid}")
-    from lib.climate_profiles import forecast_settings, outdoor_sensors
 
     conf = season_select_automation(cfg, auto)
+    helpers = parse_helpers(cfg)
+    profile = helpers.profile_sensor if helpers else "sensor.velair_profile"
     print(f"automation {name} id={aid}")
     print(f"{name} triggers -> {conf['triggers']}")
-    sensors = outdoor_sensors(auto)
-    if any(s.sun_exposed or not s.is_primary for s in sensors):
-        bits = []
-        for s in sensors:
-            flag = "sun" if s.sun_exposed else "shade"
-            bits.append(f"{s.entity}({flag},bias={s.sun_bias_c})")
-        print(f"{name} outdoor_sensors -> {', '.join(bits)}")
-        if auto.get("sun_entity"):
-            print(f"{name} sun_entity -> {auto.get('sun_entity')}")
-    settings = forecast_settings(auto)
-    if settings is not None:
-        print(
-            f"{name} forecast -> {settings.entity} {settings.direction} "
-            f"{settings.strength} lookahead={settings.lookahead_h}h "
-            f"margin={settings.margin_c}"
-        )
-    print(f"{name} actions -> {'forecast + ' if settings else ''}choose modes + Default")
+    print(f"{name} actions -> copy {profile} to select.velair_mode")
     if not dry:
         try:
             existing = client.get_automation_config(str(aid))
@@ -1231,7 +1452,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     zone = local_tz(str(tz_name) if tz_name else None)
     start, end = day_window(on_date, tz=zone, end_now_if_today=True)
 
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
     try:
         raw = client.history(
@@ -1273,7 +1494,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if not statistic_ids and not hist_ids:
         print("no collect.metrics or history_metrics defined; nothing to collect")
         return 1
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
     since = args.since
     now_utc = datetime.now(timezone.utc)
@@ -1393,7 +1614,7 @@ def cmd_thermal(args: argparse.Namespace) -> int:
     min_days = int(thermal.get("min_days") or 5)
     min_cooldown = float(thermal.get("min_cooldown_hours") or 3)
 
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
     since_d = parse_date(args.since)
     try:
@@ -1558,6 +1779,15 @@ def cmd_forecast_check(args: argparse.Namespace) -> int:
         outdoor_sensors,
         parse_climate_profiles,
     )
+    from lib.helpers import (
+        band_entity_id,
+        band_is_on,
+        build_template_helpers,
+        choose_profile_mode,
+        effective_outdoor_c_helpers,
+        outdoor_state_template,
+        parse_helpers,
+    )
     from lib.history import local_tz, parse_history
     from lib.outdoor_bias import hourly_bias, suggest_sun_bias
 
@@ -1570,9 +1800,9 @@ def cmd_forecast_check(args: argparse.Namespace) -> int:
     if not isinstance(auto, dict):
         print("no season_select automation")
         return 1
-    client = load_connection(args.url, args.token, ROOT)
+    client = load_connection(args.url, args.token, root())
     client.allow_writes = False
-    sensors = outdoor_sensors(auto)
+    helpers = parse_helpers(cfg)
     settings = forecast_settings(auto)
     try:
         ha_tz = str((client.get_config() or {}).get("time_zone") or "")
@@ -1581,44 +1811,126 @@ def cmd_forecast_check(args: argparse.Namespace) -> int:
     zone = ZoneInfo(ha_tz) if ha_tz else local_tz()
 
     readings: Dict[str, Optional[float]] = {}
+    power: Dict[str, Optional[float]] = {}
     print("# outdoor sensors")
-    for sensor in sensors:
-        st = client.get_state(sensor.entity)
-        raw = None
-        if st is not None:
-            try:
-                raw = float(st.get("state"))
-            except (TypeError, ValueError):
-                raw = None
-        readings[sensor.entity] = raw
-        flag = "sun" if sensor.sun_exposed else "shade"
-        print(
-            f"  {sensor.entity}: raw={raw} {flag} "
-            f"bias={sensor.sun_bias_c} min_el={sensor.sun_min_elevation_deg}"
+    if helpers is not None and helpers.outdoor is not None:
+        for sensor in helpers.outdoor.sensors:
+            st = client.get_state(sensor.entity)
+            raw = None
+            if st is not None:
+                try:
+                    raw = float(st.get("state"))
+                except (TypeError, ValueError):
+                    raw = None
+            readings[sensor.entity] = raw
+            gate = sensor.when_above
+            pw = None
+            if gate is not None:
+                gst = client.get_state(gate.entity)
+                if gst is not None:
+                    try:
+                        pw = float(gst.get("state"))
+                    except (TypeError, ValueError):
+                        pw = None
+                power[gate.entity] = pw
+                print(
+                    f"  {sensor.entity}: raw={raw} bias={sensor.bias_c} "
+                    f"gate={gate.entity}>={gate.min_w}W now={pw}"
+                )
+            else:
+                print(f"  {sensor.entity}: raw={raw} bias=0")
+        eff = effective_outdoor_c_helpers(readings, power, helpers.outdoor)
+        print(f"  effective_outdoor_c={eff}")
+        out_expr = outdoor_state_template(helpers.outdoor)
+        try:
+            rendered_out = client.render_template(out_expr)
+            print(f"  ha_render outdoor={rendered_out}")
+        except Exception as exc:
+            print(f"  outdoor render error: {exc}")
+        # Profile decision from helpers.
+        specs = parse_climate_profiles(cfg) if cfg.climate_profiles else []
+        hs_st = client.get_state(helpers.heating_season)
+        heating_on = str((hs_st or {}).get("state") or "") == "on"
+        day_lows: List[Optional[float]] = []
+        fc_st = client.get_state(helpers.forecast_sensor)
+        fc_rows = ((fc_st or {}).get("attributes") or {}).get("forecast") or []
+        if isinstance(fc_rows, list):
+            for row in fc_rows[:3]:
+                try:
+                    day_lows.append(float(row.get("templow")))
+                except (TypeError, ValueError, AttributeError):
+                    day_lows.append(None)
+        band_on: Dict[str, bool] = {}
+        if helpers.bands is not None:
+            for spec in specs:
+                thr = spec.when.get("outdoor_at_or_below_c")
+                if thr is None:
+                    continue
+                on = band_is_on(
+                    day_lows=day_lows,
+                    days=helpers.bands.days,
+                    thr_c=float(thr),
+                    outdoor_c=eff,
+                    live_outdoor=helpers.bands.live_outdoor,
+                )
+                band_on[spec.key] = on
+                print(
+                    f"  band {spec.key} ({spec.mode}) thr={thr} on={on} "
+                    f"entity={band_entity_id(spec.key)}"
+                )
+        mode = choose_profile_mode(
+            heating_on=heating_on, band_on=band_on, specs=specs
         )
-    sun_el = None
-    sun_entity = str(auto.get("sun_entity") or "sun.sun")
-    sun_st = client.get_state(sun_entity)
-    if sun_st is not None:
+        print(
+            f"  heating_season={heating_on} day_lows={day_lows} "
+            f"profile={mode}"
+        )
+        for helper in build_template_helpers(cfg):
+            if helper.entity_id == helpers.profile_sensor:
+                try:
+                    rendered = client.render_template(helper.state)
+                    print(f"  ha_render profile={rendered}")
+                except Exception as exc:
+                    print(f"  profile render error: {exc}")
+    else:
+        sensors = outdoor_sensors(auto)
+        for sensor in sensors:
+            st = client.get_state(sensor.entity)
+            raw = None
+            if st is not None:
+                try:
+                    raw = float(st.get("state"))
+                except (TypeError, ValueError):
+                    raw = None
+            readings[sensor.entity] = raw
+            flag = "sun" if sensor.sun_exposed else "shade"
+            print(
+                f"  {sensor.entity}: raw={raw} {flag} "
+                f"bias={sensor.sun_bias_c} min_el={sensor.sun_min_elevation_deg}"
+            )
+        sun_el = None
+        sun_entity = str(auto.get("sun_entity") or "sun.sun")
+        sun_st = client.get_state(sun_entity)
+        if sun_st is not None:
+            try:
+                sun_el = float((sun_st.get("attributes") or {}).get("elevation"))
+            except (TypeError, ValueError):
+                sun_el = None
+        print(f"  {sun_entity} elevation={sun_el}")
+        eff = effective_outdoor_c(readings, sun_el, sensors)
+        print(f"  effective_outdoor_c={eff}")
+        out_expr = outdoor_expr(auto)
         try:
-            sun_el = float((sun_st.get("attributes") or {}).get("elevation"))
-        except (TypeError, ValueError):
-            sun_el = None
-    print(f"  {sun_entity} elevation={sun_el}")
-    eff = effective_outdoor_c(readings, sun_el, sensors)
-    print(f"  effective_outdoor_c={eff}")
-    out_expr = outdoor_expr(auto)
-    try:
-        rendered_out = client.render_template("{{ " + out_expr + " }}")
-        print(f"  ha_render outdoor={rendered_out}")
-        try:
-            rend_f = float(rendered_out)
-            if eff is not None and abs(rend_f - eff) > 0.15:
-                print("  MISMATCH outdoor python vs HA render")
-        except ValueError:
-            print("  MISMATCH outdoor HA render not numeric")
-    except Exception as exc:
-        print(f"  outdoor render error: {exc}")
+            rendered_out = client.render_template("{{ " + out_expr + " }}")
+            print(f"  ha_render outdoor={rendered_out}")
+            try:
+                rend_f = float(rendered_out)
+                if eff is not None and abs(rend_f - eff) > 0.15:
+                    print("  MISMATCH outdoor python vs HA render")
+            except ValueError:
+                print("  MISMATCH outdoor HA render not numeric")
+        except Exception as exc:
+            print(f"  outdoor render error: {exc}")
 
     temps: List[Optional[float]] = []
     if settings is not None:
@@ -1747,17 +2059,69 @@ def cmd_forecast_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    """Write schedule.yaml and .env beside the script when missing.
+
+    Args:
+        args: CLI args.
+    Returns:
+        Exit code.
+    """
+    from lib.paths import bundled_text
+
+    base = root()
+    wrote = False
+    schedule = base / "schedule.yaml"
+    if schedule.exists():
+        print(f"keep existing {schedule}")
+    else:
+        schedule.write_text(bundled_text("schedule.example.yaml"), encoding="utf-8")
+        print(f"wrote {schedule}")
+        wrote = True
+    env_path = base / ".env"
+    if env_path.exists():
+        print(f"keep existing {env_path}")
+    else:
+        env_path.write_text("HA_URL=\nHA_TOKEN=\n", encoding="utf-8")
+        print(f"wrote {env_path}")
+        wrote = True
+    if not wrote:
+        print("nothing to create")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Run local stdio MCP server.
+
+    Args:
+        args: CLI args.
+    Returns:
+        Exit code.
+    """
+    from lib.mcp_stdio import serve
+
+    return serve()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI parser.
 
     Returns:
         ArgumentParser.
     """
-    p = argparse.ArgumentParser(prog="velair", description="Velair heating schedule sync")
-    p.add_argument("--config", default=str(DEFAULT_CONFIG), help="schedule.yaml path")
+    p = argparse.ArgumentParser(
+        prog="velair-schedule-sync", description="Velair heating schedule sync"
+    )
+    p.add_argument("--config", default=None, help="schedule.yaml path")
     p.add_argument("--url", default=None, help="HA URL override")
     p.add_argument("--token", default=None, help="HA token override")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    init_p = sub.add_parser("init", help="Create schedule.yaml and .env if missing")
+    init_p.set_defaults(func=cmd_init)
+
+    mcp_p = sub.add_parser("mcp", help="Local stdio MCP server")
+    mcp_p.set_defaults(func=cmd_mcp)
 
     t = sub.add_parser("test", help="Check HA connection")
     t.set_defaults(func=cmd_test)

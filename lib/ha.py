@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import os
@@ -314,54 +313,129 @@ class HaClient:
             write=True,
         )
 
-    async def ws_statistics(
-        self,
-        statistic_ids: List[str],
-        start: str,
-        end: Optional[str] = None,
-        period: str = "hour",
-    ) -> Dict[str, Any]:
-        """Fetch recorder statistics over websocket.
+    def get_entity_registry(self, entity_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch one entity registry entry.
 
         Args:
-            statistic_ids: Statistic entity ids.
-            start: ISO start.
-            end: Optional ISO end.
-            period: Bucket period.
+            entity_id: Entity id.
         Returns:
-            Statistics map.
+            Registry dict or None.
         """
-        import websockets
+        try:
+            entry = self.ws_command(
+                "config/entity_registry/get", {"entity_id": entity_id}
+            )
+        except RuntimeError as exc:
+            if "not_found" in str(exc):
+                return None
+            raise
+        return entry if isinstance(entry, dict) else None
 
-        base = self.url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
-        uri = base + "/api/websocket"
-        ssl_ctx = ssl.create_default_context() if uri.startswith("wss://") else None
-        async with websockets.connect(uri, ssl=ssl_ctx) as ws:
-            hello = json.loads(await ws.recv())
-            if hello.get("type") != "auth_required":
-                raise RuntimeError(f"unexpected ws hello: {hello}")
-            await ws.send(json.dumps({"type": "auth", "access_token": self.token}))
-            auth = json.loads(await ws.recv())
-            if auth.get("type") != "auth_ok":
-                raise RuntimeError(f"ws auth failed: {auth}")
-            msg_id = 1
-            payload: Dict[str, Any] = {
-                "id": msg_id,
-                "type": "recorder/statistics_during_period",
-                "start_time": start,
-                "statistic_ids": statistic_ids,
-                "period": period,
-                "types": ["state", "sum", "change", "mean"],
-            }
-            if end:
-                payload["end_time"] = end
-            await ws.send(json.dumps(payload))
-            while True:
-                raw = json.loads(await ws.recv())
-                if raw.get("id") == msg_id:
-                    if not raw.get("success"):
-                        raise RuntimeError(f"statistics failed: {raw}")
-                    return raw.get("result") or {}
+    def start_options_flow(self, entry_id: str, *, write: bool = False) -> Dict[str, Any]:
+        """Start a config-entry options flow.
+
+        Args:
+            entry_id: Config entry id.
+            write: Count as mutating (create/update). Dry-run reads use False.
+        Returns:
+            Flow form result.
+        """
+        result = self.request(
+            "POST",
+            "/api/config/config_entries/options/flow",
+            {"handler": entry_id, "show_advanced_options": True},
+            write=write,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"options flow start failed for {entry_id}")
+        return result
+
+    def continue_options_flow(
+        self, flow_id: str, user_input: Dict[str, Any], *, write: bool = True
+    ) -> Dict[str, Any]:
+        """Submit one options-flow step.
+
+        Args:
+            flow_id: Flow id.
+            user_input: Form values.
+            write: Mutating flag.
+        Returns:
+            Flow result.
+        """
+        result = self.request(
+            "POST",
+            f"/api/config/config_entries/options/flow/{flow_id}",
+            user_input,
+            write=write,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"options flow step failed for {flow_id}")
+        return result
+
+    def abort_options_flow(self, flow_id: str) -> None:
+        """Abort an options flow without saving.
+
+        Args:
+            flow_id: Flow id.
+        """
+        self.request(
+            "DELETE",
+            f"/api/config/config_entries/options/flow/{flow_id}",
+            write=False,
+        )
+
+    def start_config_flow(self, handler: str, *, write: bool = True) -> Dict[str, Any]:
+        """Start a config flow.
+
+        Args:
+            handler: Integration domain.
+            write: Mutating flag.
+        Returns:
+            Flow form result.
+        """
+        result = self.request(
+            "POST",
+            "/api/config/config_entries/flow",
+            {"handler": handler, "show_advanced_options": True},
+            write=write,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"config flow start failed for {handler}")
+        return result
+
+    def continue_config_flow(
+        self, flow_id: str, user_input: Dict[str, Any], *, write: bool = True
+    ) -> Dict[str, Any]:
+        """Submit one config-flow step.
+
+        Args:
+            flow_id: Flow id.
+            user_input: Form values.
+            write: Mutating flag.
+        Returns:
+            Flow result.
+        """
+        result = self.request(
+            "POST",
+            f"/api/config/config_entries/flow/{flow_id}",
+            user_input,
+            write=write,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"config flow step failed for {flow_id}")
+        return result
+
+    def abort_config_flow(self, flow_id: str) -> None:
+        """Abort a config flow without saving.
+
+        Args:
+            flow_id: Flow id.
+        """
+        self.request(
+            "DELETE",
+            f"/api/config/config_entries/flow/{flow_id}",
+            write=False,
+        )
 
     def statistics(
         self,
@@ -370,7 +444,7 @@ class HaClient:
         end: Optional[str] = None,
         period: str = "hour",
     ) -> Dict[str, Any]:
-        """Sync wrapper for ws statistics.
+        """Fetch recorder statistics over stdlib websocket.
 
         Args:
             statistic_ids: Ids.
@@ -380,7 +454,17 @@ class HaClient:
         Returns:
             Result map.
         """
-        return asyncio.run(self.ws_statistics(statistic_ids, start, end, period))
+        fields: Dict[str, Any] = {
+            "start_time": start,
+            "statistic_ids": statistic_ids,
+            "period": period,
+            "types": ["state", "sum", "change", "mean"],
+        }
+        if end:
+            fields["end_time"] = end
+        return _ws_command(
+            self.url, self.token, "recorder/statistics_during_period", fields
+        )
 
     def ws_command(self, msg_type: str, fields: Optional[Dict[str, Any]] = None, *, write: bool = False) -> Any:
         """Send one HA websocket command.
@@ -439,11 +523,19 @@ def _ws_command(url: str, token: str, msg_type: str, fields: Dict[str, Any]) -> 
         status = buf.split(b"\r\n", 1)[0].decode(errors="replace")
         if " 101 " not in status:
             raise RuntimeError(f"websocket handshake failed: {status}")
+        _, _, leftover = buf.partition(b"\r\n\r\n")
 
         def recv_exact(n: int) -> bytes:
+            nonlocal leftover
             data = b""
             while len(data) < n:
-                part = sock.recv(n - len(data))
+                need = n - len(data)
+                if leftover:
+                    take = leftover[:need]
+                    leftover = leftover[need:]
+                    data += take
+                    continue
+                part = sock.recv(need)
                 if not part:
                     raise RuntimeError("websocket closed")
                 data += part
@@ -493,11 +585,15 @@ def _ws_command(url: str, token: str, msg_type: str, fields: Dict[str, Any]) -> 
         auth = recv_json()
         if auth.get("type") != "auth_ok":
             raise RuntimeError(f"ws auth failed: {auth.get('type')}")
-        send_text(json.dumps({"id": 1, "type": msg_type, **fields}))
-        reply = recv_json()
-        if not reply.get("success"):
-            raise RuntimeError(f"{msg_type} failed: {reply.get('error') or reply}")
-        return reply.get("result")
+        msg_id = 1
+        send_text(json.dumps({"id": msg_id, "type": msg_type, **fields}))
+        while True:
+            reply = recv_json()
+            if reply.get("id") != msg_id:
+                continue
+            if not reply.get("success"):
+                raise RuntimeError(f"{msg_type} failed: {reply.get('error') or reply}")
+            return reply.get("result")
     finally:
         sock.close()
 

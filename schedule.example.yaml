@@ -313,6 +313,48 @@ collect:
     - climate.radiators
     min_days: 5
     min_cooldown_hours: 3
+# Managed season helpers. season_select copies sensor.velair_profile only.
+# Outdoor bias uses Forecast.Solar "power now" for the same face as the
+# outdoor sensor (not sun.sun). See SETUP.md when that sensor is missing.
+helpers:
+  forecast_sensor: sensor.legacy_forecasts
+  profile_sensor: sensor.velair_profile
+  outdoor:
+    entity_id: sensor.velair_outdoor_effective
+    sensors:
+      sensor.outdoor_temperature:
+        bias_c: 4
+        when_above:
+          entity: sensor.power_production_now
+          min_w: 100
+          note: match Forecast.Solar plane to the outdoor sensor face
+  seasons:
+    heating_season:
+      entity_id: binary_sensor.heating_season
+      name: Heating Season
+      labels: [heating]
+      all:
+      - {day: 0, field: low, below_c: 16}
+      - {day: 0, field: high, below_c: 18}
+      - {day: 1, field: high, below_c: 20}
+    lowheating_season:
+      entity_id: binary_sensor.lowheating_season
+      name: LowHeating Season
+      labels: [heating]
+      all:
+      - {day: 0, field: low, below_c: 5}
+      - {day: 0, field: high, above_c: 7}
+    tropic_season:
+      entity_id: binary_sensor.tropic_season
+      name: Tropic Season
+      labels: [heating]
+      any:
+      - {day: 0, field: high, above_c: 25}
+      - {day: 1, field: high, above_c: 25}
+      - {day: 2, field: high, above_c: 25}
+  bands:
+    days: [0, 1]
+    live_outdoor: true
 automations:
   season_select:
     type: season_select
@@ -320,15 +362,6 @@ automations:
     alias: Velair season profile select
     heating_season: binary_sensor.heating_season
     outdoor: sensor.outdoor_temperature
-    sun_entity: sun.sun
-    outdoor_sensors:
-      sensor.outdoor_temperature:
-        sun_exposed: true
-        sun_bias_c: 4
-        sun_min_elevation_deg: 5
-        note: sunny side; reads warm at midday
-      # sensor.north_wall_temperature:
-      #   sun_exposed: false
     forecast:
       entity: weather.forecast_home
       direction: early_only

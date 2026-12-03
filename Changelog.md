@@ -4,13 +4,31 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Platform-neutral zipapp `dist/velair-schedule-sync.py` (`python
+  scripts/pack.py` / `make pack`): pure Python only, vendored PyYAML,
+  stdlib MCP stdio server (`mcp` command) and `init`.
+- Agent tools over the existing CLI (`read_file`, `edit_schedule`,
+  validate/show/compare/collect/thermal/apply dry-run, …) with path and
+  live-apply guards.
+- README rewritten for non-technical setup (goal, goals list, Claude
+  Desktop / Claude Code).
+
 ### Changed
 
+- Recorder statistics use the stdlib websocket client; the `websockets`
+  package is removed. App runtime needs no pip packages; pytest lives in
+  `requirements-dev.txt`.
+- House paths resolve beside `sys.argv[0]` so the zipapp reads
+  `schedule.yaml` / `.env` next to the downloaded file.
 - Managed automations always get HA labels `managed` and `velair-sync`
   (plus any yaml `labels`).
-- `season_select` always re-evaluates (outdoor state + 15 min poll) and
-  builds one `{key}_stable` wait per outdoor `climate_profiles` band so
-  Default and step-downs work without hardcoded Cold/−5 logic.
+- `season_select` copies `sensor.velair_profile` onto `select.velair_mode`
+  (profile state + 15 min poll). Outdoor bands hold through mild afternoons
+  while the daily forecast low stays at or below the threshold.
+- Sun-exposed outdoor bias uses Forecast.Solar "power now" for the same
+  face as the sensor (not `sun.sun`).
 - SETUP asks for RC300 heating curves; AGENTS offers one panel curve step
   before another schedule cut when supply request stays unreachable.
 - `context.heating_curves` schema (including `room_offset_k`) checked by
@@ -18,10 +36,13 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- `season_select` sun-exposed / additional outdoor sensors (min of
-  corrected readings) and forecast-driven Cold entry/hold with named
-  strength levels; `make forecast` / `forecast-check` read-only decision
-  check (optional `--bias-days`).
+- `helpers` block: managed season binaries, `sensor.velair_outdoor_effective`,
+  one `binary_sensor.velair_band_<key>` per outdoor climate profile, and
+  `sensor.velair_profile` enum (labels `managed` + `velair-sync`).
+- SETUP guidance to import Forecast.Solar power-now sensors and configure
+  a matching plane when the outdoor sensor is sun-exposed.
+- `make forecast` / `forecast-check` read-only decision check (optional
+  `--bias-days`), including helpers outdoor / band / profile when present.
 - `make thermal` / `collect.thermal`: read-only daily UA (W/K) and
   cool-down tau fit with derived storage C (kWh/K); schema, tests, and
   AGENTS tuning step. No schedule or control use yet.

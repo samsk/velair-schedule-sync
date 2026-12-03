@@ -10,7 +10,7 @@ RUN := $(COMPOSE) run --rm --volume $(ROOT):/app velair
 PYTEST := $(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair -m pytest
 ARGS ?=
 
-.PHONY: help build validate show compare test backup restore apply apply-yes collect thermal forecast fixtures check ha-up ha-down test-ha
+.PHONY: help build pack validate show compare test backup restore apply apply-yes collect thermal forecast fixtures check ha-up ha-down test-ha
 
 help: ## list targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?##' $(MAKEFILE_LIST) | \
@@ -18,6 +18,9 @@ help: ## list targets
 
 build: ## build image
 	$(COMPOSE) build
+
+pack: ## build platform-neutral zipapp dist/velair-schedule-sync.py
+	$(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair scripts/pack.py
 
 validate: ## lint schedule offline
 	$(RUN) validate $(ARGS)
