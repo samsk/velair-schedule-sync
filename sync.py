@@ -1322,6 +1322,203 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_thermal(args: argparse.Namespace) -> int:
+    """Fit UA and cool-down tau from HA stats/history (read-only).
+
+    Args:
+        args: CLI args with since/until/dry-run.
+    Returns:
+        Exit code.
+    """
+    from zoneinfo import ZoneInfo
+
+    from lib.history import local_tz, parse_date, parse_history
+    from lib.thermal import (
+        build_daily_points,
+        extract_cooldown_segments,
+        fit_tau,
+        fit_ua,
+        format_daily_table,
+        format_tau_summary,
+        format_ua_summary,
+        mean_indoor_by_hour,
+        results_payload,
+    )
+
+    cfg = _cfg(args.config)
+    collect = cfg.collect or {}
+    errors = check_collect(collect, known_specifiers=list(cfg.specifiers))
+    if errors:
+        for err in errors:
+            print(f"collect schema: {err}")
+        return 1
+    thermal = collect.get("thermal")
+    if not isinstance(thermal, dict):
+        print("collect.thermal missing; add the block first")
+        return 1
+    metrics = collect.get("metrics") or {}
+    produced_name = str(thermal.get("produced_metric") or "produced_kwh")
+    outdoor_name = str(thermal.get("outdoor_metric") or "outdoor_c")
+    produced_spec = metrics.get(produced_name) or {}
+    outdoor_spec = metrics.get(outdoor_name) or {}
+    produced_stat = str(produced_spec.get("stat") or "")
+    outdoor_stat = str(outdoor_spec.get("stat") or "")
+    if not produced_stat or not outdoor_stat:
+        print("collect.thermal metrics lack stat ids")
+        return 1
+    rooms = [str(x) for x in (thermal.get("rooms") or [])]
+    tau_rooms = [str(x) for x in (thermal.get("tau_rooms") or rooms)]
+    if not rooms:
+        print("collect.thermal.rooms is empty")
+        return 1
+    reference = float(thermal.get("reference_indoor_c") or 21.0)
+    min_days = int(thermal.get("min_days") or 5)
+    min_cooldown = float(thermal.get("min_cooldown_hours") or 3)
+
+    client = load_connection(args.url, args.token, ROOT)
+    client.allow_writes = False
+    since_d = parse_date(args.since)
+    try:
+        ha_tz = str((client.get_config() or {}).get("time_zone") or "")
+    except Exception:
+        ha_tz = ""
+    zone = ZoneInfo(ha_tz) if ha_tz else local_tz()
+    now_local = datetime.now(timezone.utc).astimezone(zone)
+    until_d = parse_date(args.until) if args.until else now_local.date()
+    if until_d < since_d:
+        print("--until must be on or after --since")
+        return 1
+    bound_start = datetime.combine(since_d, datetime.min.time(), tzinfo=zone)
+    bound_end = datetime.combine(until_d, datetime.max.time(), tzinfo=zone)
+    if until_d >= now_local.date():
+        bound_end = now_local
+    start_iso = bound_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    end_iso = bound_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+    try:
+        stats = client.statistics(
+            [produced_stat, outdoor_stat], start_iso, end_iso, period="hour"
+        )
+    except Exception as exc:
+        print(f"statistics error: {exc}")
+        return 1
+    produced_rows = stats.get(produced_stat) or []
+    outdoor_rows = stats.get(outdoor_stat) or []
+
+    histories: Dict[str, Any] = {}
+    for eid in sorted(set(rooms + tau_rooms)):
+        try:
+            histories[eid] = client.history(
+                eid, bound_start.isoformat(), bound_end.isoformat()
+            )
+        except Exception as exc:
+            print(f"history error {eid}: {exc}")
+            histories[eid] = []
+
+    indoor_lists: Dict[Any, List[float]] = {}
+    room_samples: Dict[str, Any] = {}
+    for eid in rooms:
+        samples = parse_history(
+            histories.get(eid) or [],
+            actual_attr="current_temperature",
+            setpt_attr="temperature",
+        )
+        room_samples[eid] = samples
+        hourly = mean_indoor_by_hour(
+            samples, bound_start=bound_start, bound_end=bound_end, tz=zone
+        )
+        for hour, value in hourly.items():
+            indoor_lists.setdefault(hour, []).append(float(value))
+    indoor_mean = {
+        hour: float(sum(vals) / len(vals)) for hour, vals in indoor_lists.items()
+    }
+
+    days = build_daily_points(
+        produced_rows=produced_rows,
+        outdoor_rows=outdoor_rows,
+        indoor_by_hour=indoor_mean,
+        reference_indoor_c=reference,
+        tz=zone,
+    )
+    ua = fit_ua(days, min_days=min_days)
+    print("# thermal daily")
+    print(format_daily_table(days))
+    print()
+    if ua is None:
+        print(f"UA: insufficient days (need >= {min_days})")
+    else:
+        print(format_ua_summary(ua))
+    print()
+
+    from lib.thermal import hour_values_from_stats
+
+    produced_by_hour = hour_values_from_stats(
+        produced_rows, tz=zone, field="state", fallback_field="change"
+    )
+    outdoor_by_hour = hour_values_from_stats(
+        outdoor_rows, tz=zone, field="mean", fallback_field="state"
+    )
+
+    tau_fits = []
+    ua_w = None if ua is None else ua.ua_zero_w_k
+    for eid in tau_rooms:
+        samples = room_samples.get(eid)
+        if samples is None:
+            samples = parse_history(
+                histories.get(eid) or [],
+                actual_attr="current_temperature",
+                setpt_attr="temperature",
+            )
+        segments = extract_cooldown_segments(
+            entity=eid,
+            samples=samples,
+            produced_by_hour=produced_by_hour,
+            outdoor_by_hour=outdoor_by_hour,
+            tz=zone,
+            min_hours=min_cooldown,
+        )
+        fit = fit_tau(segments, ua_w_k=ua_w, min_hours=min_cooldown)
+        if fit is not None:
+            tau_fits.append(fit)
+        else:
+            print(f"tau {eid}: no usable cool-down segments")
+    if tau_fits:
+        print(format_tau_summary(tau_fits, ua_w_k=ua_w))
+    house = (cfg.context or {}).get("house") or {}
+    aku_liters = house.get("aku_liters")
+    if aku_liters is not None:
+        from lib.thermal import buffer_capacity_kwh_per_k
+
+        print(
+            f"\nbuffer {aku_liters} l -> "
+            f"{buffer_capacity_kwh_per_k(float(aku_liters)):.3f} kWh/K"
+        )
+
+    payload = results_payload(
+        ua=ua,
+        tau_fits=tau_fits,
+        aku_liters=None if aku_liters is None else float(aku_liters),
+    )
+    entry = {
+        "date": now_local.strftime("%Y-%m-%d"),
+        "period": f"{since_d.isoformat()}/{until_d.isoformat()}",
+        "results": {"thermal": payload},
+        "verdict": "read-only UA/tau fit; no schedule change",
+        "changes": None,
+    }
+    print()
+    print(yaml.safe_dump({"thermal_review": entry}, sort_keys=False))
+    if args.dry_run:
+        print("dry-run: reviews not written")
+        return 0
+    reviews = list(cfg.raw.get("reviews") or [])
+    reviews.append(entry)
+    cfg.raw["reviews"] = reviews
+    save_config(cfg)
+    print(f"appended reviews entry ({len(reviews)} total)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI parser.
 
@@ -1378,6 +1575,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--since", required=True)
     c.add_argument("--dry-run", action="store_true")
     c.set_defaults(func=cmd_collect)
+
+    th = sub.add_parser("thermal", help="Fit UA and cool-down tau (read-only)")
+    th.add_argument("--since", required=True)
+    th.add_argument("--until", default=None, help="YYYY-MM-DD (default: today)")
+    th.add_argument("--dry-run", action="store_true")
+    th.set_defaults(func=cmd_thermal)
 
     return p
 

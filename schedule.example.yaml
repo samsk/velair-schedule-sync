@@ -2,6 +2,7 @@
 # House facts stay in this file. The script stays generic.
 version: 1
 context:
+  updated: 2026-12-03
   summary: Preheat floors and radiators in the cheap window, then hold heat
     through the day. Use midday only when outdoor temperature lifts COP.
   tariff:
@@ -12,6 +13,8 @@ context:
     note: Windows live under specifiers. Each calendar day resets.
   house:
     store: building mass
+    aku_liters: 300
+    aku_role: small high-temp buffer, charged at the end of low tariff
   entity_roles:
     climate.buffer: small high-temp store, charged at the end of low tariff
     climate.radiators: living-space radiators
@@ -21,6 +24,31 @@ context:
   - Do not stack buffer and radiators on the heat pump
   - Buffer charges only inside an LT specifier
   - Midday high tariff is a low-temp top-up unless COP justifies more
+  - RC300 curves live under context.heating_curves; panel changes stay manual
+  - "Room-value offset (posun priestorovej hodnoty): positive raises heat;
+    negative lowers it. User sets these on the heat-pump panel"
+  - collect.thermal fits UA/tau read-only; not used for control yet
+  # Optional panel numbers. validate checks keys only; not used for control.
+  heating_curves:
+    climate.buffer:
+      design_supply_c: 46
+      room_offset_k: 0
+      design_outdoor_c: -12
+    climate.radiators:
+      supply_warm_c: 30
+      supply_design_c: 48
+      max_supply_c: 51
+      room_influence_k: 3
+      room_offset_k: -1
+      design_outdoor_c: -12
+    climate.floor:
+      supply_warm_c: 23
+      supply_design_c: 35
+      max_supply_c: 38
+      room_influence_k: 4
+      room_offset_k: -1
+      design_outdoor_c: -12
+  data_used: []
   expectations:
   - id: morning_comfort
     target_min_c: 21
@@ -189,12 +217,39 @@ schedules:
     - time: '17:00'
       temp: 15.5
       hvac_mode: heat
+# Apply-time overlay into Default only (`apply --profile`). Not live Velair.
+profiles: {}
+# Optional Velair seasonal profiles. schedules stay Default; Home Assistant
+# selects select.velair_mode by priority. Off season must be highest.
+# Hold form uses zones; offset form uses from: default + offset_c + entities.
+climate_profiles:
+  off_season:
+    mode: Off season
+    priority: 100
+    when:
+      heating_season: 'off'
+    zones:
+      climate.buffer: {temp: 15.5, hvac_mode: heat}
+      climate.radiators: {temp: 15.5, hvac_mode: heat}
+      climate.floor: {temp: 15.5, hvac_mode: heat}
+  cold:
+    mode: Cold
+    priority: 50
+    when:
+      heating_season: 'on'
+      outdoor_at_or_below_c: -5
+      for_minutes: 120
+    zones:
+      climate.buffer: {temp: 10, hvac_mode: heat}
 scheduler:
   status_sensor: sensor.heating_scheduler_scheduler_status
   paused_state: paused
 collect:
   period: hour
   metrics:
+    eheater_kwh:
+      stat: sensor.heat_pump_backup_heater
+      agg: change_sum
     consumed_kwh:
       stat: sensor.heat_pump_energy
       agg: state_sum
@@ -215,50 +270,42 @@ collect:
       num: consumed_kwh
       den: hdh
   # Optional overrides for `make compare` (defaults: climate entity attrs).
-  # compare:
-  #   climate.radiators:
-  #     entity: climate.radiators
-  #     actual_attr: current_temperature
-  #     setpt_attr: temperature
-  # History metrics use recorder history (not long-term statistics).
-  # Optional windows list uses schedule specifier names; omit for full since..now.
-  # history_metrics:
-  #   compressor_mod_mean:
-  #     entity: sensor.actual_modulation
-  #     agg: mean
-  #     windows: [LT_weekend]
-  #   compressor_mod_high_h:
-  #     entity: sensor.actual_modulation
-  #     agg: hours_at_or_above
-  #     threshold: 95
-  #     windows: [LT_weekend]
-  #   outdoor_lt_mean:
-  #     entity: sensor.outdoor_temperature
-  #     agg: mean
-  #     windows: [LT_weekend]
-# Optional Velair seasonal profiles. schedules stay Default; Home Assistant
-# selects select.velair_mode by priority. Off season must be highest.
-climate_profiles:
-  off_season:
-    mode: Off season
-    priority: 100
-    when:
-      heating_season: 'off'
-    zones:
-      climate.radiators: {temp: 15.5, hvac_mode: heat}
-      climate.floor: {temp: 15.5, hvac_mode: heat}
-  cold:
-    mode: Cold
-    priority: 50
-    when:
-      heating_season: 'on'
-      outdoor_at_or_below_c: -20
-      for_minutes: 30
-    from: default
-    offset_c: -1
-    entities:
-    - climate.radiators
+  compare:
+    climate.radiators:
+      entity: climate.radiators
+      actual_attr: current_temperature
+      setpt_attr: temperature
+  # Recorder history (not long-term statistics). windows use specifier names;
+  # omit windows to use the full --since..now span.
+  history_metrics:
+    compressor_mod_mean:
+      entity: sensor.actual_modulation
+      agg: mean
+      windows: [LT_weekend]
+    compressor_mod_high_h:
+      entity: sensor.actual_modulation
+      agg: hours_at_or_above
+      threshold: 95
+      windows: [LT_weekend]
+    outdoor_lt_mean:
+      entity: sensor.outdoor_temperature
+      agg: mean
+      windows: [LT_weekend]
+  # Read-only UA/tau fit (`make thermal`). Needs produced + outdoor metrics
+  # and climate entities with current_temperature. rooms = envelope mean;
+  # tau_rooms = per-circuit cool-down (may include colder rooms).
+  thermal:
+    produced_metric: produced_kwh
+    outdoor_metric: outdoor_c
+    reference_indoor_c: 21.0
+    rooms:
     - climate.floor
+    - climate.radiators
+    tau_rooms:
+    - climate.floor
+    - climate.radiators
+    min_days: 5
+    min_cooldown_hours: 3
 automations:
   season_select:
     type: season_select
@@ -266,12 +313,17 @@ automations:
     alias: Velair season profile select
     heating_season: binary_sensor.heating_season
     outdoor: sensor.outdoor_temperature
+    labels:
+    - heating
   outdoor_gate:
     type: outdoor_gate
+    id: outdoor_gate_example
     alias: Stop a circuit when outdoor is too cold
     entity: climate.floor
     outdoor_sensor: sensor.outdoor_temperature
     min_outdoor_c: 5
+    labels:
+    - heating
   dhw_charge:
     type: time_switch
     id: dhw_charge_example
@@ -279,6 +331,8 @@ automations:
     entity: switch.dhw_charge
     temp_sensor: sensor.dhw_temperature
     below_c: 45
+    labels:
+    - tuv
     triggers:
     - at: LT_workday+1:00
       weekday: [mon, tue, wed, thu, fri]

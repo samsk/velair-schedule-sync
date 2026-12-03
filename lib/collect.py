@@ -448,4 +448,63 @@ def check_collect(
         for d in dens:
             if d not in metric_names:
                 errors.append(f"collect.ratios.{name}: unknown den {d!r}")
+
+    for msg in check_thermal(collect.get("thermal"), metric_names=metric_names):
+        errors.append(msg)
+    return errors
+
+
+def check_thermal(
+    thermal: Any, *, metric_names: Optional[Iterable[str]] = None
+) -> List[str]:
+    """Validate optional collect.thermal block.
+
+    Args:
+        thermal: collect.thermal value or None.
+        metric_names: Known collect.metrics names.
+    Returns:
+        Error strings.
+    """
+    if thermal is None:
+        return []
+    if not isinstance(thermal, dict):
+        return ["collect.thermal must be a mapping"]
+    errors: List[str] = []
+    known = set(metric_names or [])
+    produced = thermal.get("produced_metric")
+    outdoor = thermal.get("outdoor_metric")
+    if not produced:
+        errors.append("collect.thermal: missing produced_metric")
+    elif known and str(produced) not in known:
+        errors.append(f"collect.thermal: unknown produced_metric {produced!r}")
+    if not outdoor:
+        errors.append("collect.thermal: missing outdoor_metric")
+    elif known and str(outdoor) not in known:
+        errors.append(f"collect.thermal: unknown outdoor_metric {outdoor!r}")
+    dhw = thermal.get("dhw_metric")
+    if dhw is not None and known and str(dhw) not in known:
+        errors.append(f"collect.thermal: unknown dhw_metric {dhw!r}")
+    for key in ("rooms", "tau_rooms"):
+        rooms = thermal.get(key)
+        if rooms is None:
+            continue
+        if not isinstance(rooms, list) or not rooms:
+            errors.append(f"collect.thermal.{key}: must be a non-empty list")
+            continue
+        for room in rooms:
+            if not isinstance(room, str) or not room:
+                errors.append(f"collect.thermal.{key}: entries must be strings")
+                break
+    ref = thermal.get("reference_indoor_c")
+    if ref is not None and not isinstance(ref, (int, float)):
+        errors.append("collect.thermal.reference_indoor_c: must be numeric")
+    for key, minimum in (("min_days", 2), ("min_cooldown_hours", 2)):
+        raw = thermal.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            errors.append(f"collect.thermal.{key}: must be numeric")
+            continue
+        if float(raw) < minimum:
+            errors.append(f"collect.thermal.{key}: must be >= {minimum}")
     return errors

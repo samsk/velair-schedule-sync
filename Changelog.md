@@ -18,6 +18,14 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `make thermal` / `collect.thermal`: read-only daily UA (W/K) and
+  cool-down tau fit with derived storage C (kWh/K); schema, tests, and
+  AGENTS tuning step. No schedule or control use yet.
+- SETUP / example schedule: configure `collect.thermal` on new houses when
+  produced-heat, outdoor, and climate room temps are available.
+- `schedule.example.yaml` covers heating_curves (incl. `room_offset_k`),
+  `history_metrics`, `compare`, `thermal`, Cold hold + Off season profiles,
+  and automation `labels`.
 - `collect.history_metrics`: windowed recorder-history aggregations
   (`mean` / `min` / `max` / `hours_at_or_above`) merged into collect
   reviews; schema validation and tests.

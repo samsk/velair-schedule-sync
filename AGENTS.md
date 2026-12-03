@@ -7,6 +7,8 @@ in during the low-tariff window, or in hours when the outdoor temperature
 
 New house without `schedule.yaml`? Follow [`SETUP.md`](SETUP.md) first:
 import from Home Assistant, then interview the user before writing config.
+Include `collect.thermal` when produced-heat, outdoor, and room-temp
+inputs exist (see SETUP Measurement / Step 3).
 
 ## Golden rules
 
@@ -35,7 +37,10 @@ import from Home Assistant, then interview the user before writing config.
    drop `--dry-run` to append a review. Compare against `expectations`.
    For room under/overshoot, run
    `make compare ARGS='--entity <climate> --day <day> --date YYYY-MM-DD'`
-   (sched vs live setpt vs actual).
+   (sched vs live setpt vs actual). For whole-house loss and storage,
+   run `make thermal ARGS='--since <date> --dry-run'` (UA W/K, cool-down
+   tau, derived C kWh/K); read-only, no schedule change. Forecast pre-heat
+   that uses these numbers is deferred.
 3. **Diagnose** before editing. Check the hour-by-hour story, not just
    daily totals: setpoints, supply and tank temps, pump modulation, heat
    pump mode, outdoor temp. Recorder statistics and history are fine for
@@ -158,6 +163,10 @@ Start a new house from `schedule.example.yaml`.
   timezone from `/api/config`. Omit `windows` to use the full
   `--since`..now span. Results merge into the same `collect` review
   output as statistic metrics.
+  Optional `collect.thermal` configures `make thermal`: metric names for
+  produced heat and outdoor temp, `rooms` / `tau_rooms`,
+  `reference_indoor_c`, `min_days`, `min_cooldown_hours`. Read-only fit
+  of UA (W/K) and cool-down tau; not used for control yet.
 - `scheduler` — optional `{status_sensor, paused_state}` for `test`.
 - `groups`, `profiles`, `climate_profiles`, `automations`,
   `legacy_disable`, `backup`.
@@ -272,6 +281,7 @@ make check                          # offline pytest + fake HA
 make test                           # HA connection, read-only
 make collect ARGS='--since <date> --dry-run'
 make collect ARGS='--since <date>'  # appends a review
+make thermal ARGS='--since <date> --dry-run'  # UA/tau fit, no writes
 make apply                          # dry-run diff, 0 writes
 make apply-yes                      # only when asked; writes a backup
 make restore ARGS='backups/<file>.yaml'

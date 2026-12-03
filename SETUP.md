@@ -43,6 +43,11 @@ Import or list:
  heating degree hours, COP, tank (buffer, DHW) temperatures, compressor and
  circuit-pump modulation, tariff meter readings. Check which have recorder
  statistics (`metrics`) and which only have history (`history_metrics`).
+- **Thermal-fit readiness**: if produced-heat and outdoor statistics exist,
+  note which climate entities expose a usable `current_temperature` (for
+  `collect.thermal.rooms` / `tau_rooms`). Prefer main living floors; skip
+  biased or misplaced sensors. Confirm a few days of climate history remain
+  in the recorder (retention often ~10–20 days).
 - **Tariff signal**: a tariff sensor or switch (HT/LT state) if present.
  Its history shows the real LT/HT clocks.
 - **Recent history** (7–14 days): setpoints, room temps, outdoor temp,
@@ -135,6 +140,9 @@ For each climate entity:
 ### Measurement
 
 - Which sensors are trusted for energy, COP, outdoor temp?
+- Comfort reference indoor temperature for thermal fit when room history is
+  missing (default ~21 °C)? Which climates best represent the main envelope
+  (`collect.thermal.rooms`) vs cool-down per circuit (`tau_rooms`)?
 - What does success look like: lower cost, fewer backup-heater kWh, steady
  comfort, fewer complaints?
 
@@ -153,6 +161,12 @@ For each climate entity:
 - `automations`: only those the user wants managed.
 - `collect`: `metrics`, `ratios` (COP, kWh/HDH, LT share), and
  `history_metrics` for modulation, tank and outdoor windows.
+- `collect.thermal` when produced-heat and outdoor metrics exist and at
+  least one climate has usable `current_temperature`: set
+  `produced_metric`, `outdoor_metric`, `reference_indoor_c`, `rooms`
+  (envelope mean), `tau_rooms` (per-circuit cool-down), `min_days`,
+  `min_cooldown_hours`. Omit the block only when those inputs are missing;
+  note the gap in `design_notes`.
 
 ## Step 4: Verify and hand over
 
@@ -162,6 +176,9 @@ For each climate entity:
  circuit, before/after vs imported schedule, heat hours in-LT and off-LT
  with signed deltas.
 - `make apply` dry-run. Apply only when the user asks.
+- If `collect.thermal` is configured, dry-run
+  `make thermal ARGS='--since <~14d> --dry-run'` and show UA / tau / C; do
+  not append a review unless the user asks.
 - Append the first `reviews` entry: what was imported, what the user
  answered, which defaults are assumptions. Run `make collect` after 2–3
  days and tune with `AGENTS.md`.
