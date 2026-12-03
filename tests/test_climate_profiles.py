@@ -131,11 +131,11 @@ def _with_offset_cold(cfg: ScheduleConfig) -> ScheduleConfig:
 
 
 def test_cold_holds_hc1_only(cfg: ScheduleConfig) -> None:
-    """Cold holds climate.hc1 at 15.5 all day; other circuits stay Default."""
+    """Cold holds climate.hc1 at 10 C all day; other circuits stay Default."""
     nodes = resolve_climate_profile_day(cfg, "cold", "climate.hc1", "mon")
     assert len(nodes) == 1
     assert nodes[0].clock == "00:00"
-    assert nodes[0].temp == 15.5
+    assert nodes[0].temp == 10.0
     assert nodes[0].hvac_mode == "heat"
     cold_spec = next(s for s in parse_climate_profiles(cfg) if s.key == "cold")
     assert list(cold_spec.zones.keys()) == ["climate.hc1"]
@@ -200,7 +200,7 @@ def test_cold_hold_body_only_hc1(cfg: ScheduleConfig) -> None:
     assert list(body["zones"].keys()) == ["climate.hc1"]
     mon = body["zones"]["climate.hc1"]["schedule"]["monday"]
     assert len(mon) == 1
-    assert mon[0]["temperature"] == 15.5
+    assert mon[0]["temperature"] == 10.0
 
 
 def test_off_season_hold_one_node(cfg: ScheduleConfig) -> None:

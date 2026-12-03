@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from lib.config import load_config
+from lib.config import check_heating_curves, load_config
 from lib.lint import validate
 
 
@@ -92,6 +92,10 @@ def test_missing_midnight(schedule_raw: dict, tmp_path: Path) -> None:
 def test_dhw_overlap(schedule_raw: dict, tmp_path: Path) -> None:
     """DHW trigger during hc2 boost fails overlap rule."""
     data = copy.deepcopy(schedule_raw)
+    # Live peak is 20.5 (not above the overlap threshold); raise it for this test.
+    for node in data["schedules"]["climate.hc2"]["weekday"]:
+        if node.get("time") == "LT+4:15":
+            node["temp"] = 21.0
     data["automations"]["tuv_charge"]["triggers"] = [
         {"at": "LT+4:15", "weekday": ["mon", "tue", "wed", "thu", "fri"]},
         {"at": "LT_weekend_morning+3:00", "weekday": ["sat", "sun"]},
@@ -132,3 +136,35 @@ def test_bad_collect_ratio(schedule_raw: dict, tmp_path: Path) -> None:
     text = "\n".join(f.format() for f in validate(cfg))
     assert "[builtin:config_schema]" in text
     assert "unknown num" in text
+
+
+def test_heating_curves_live_house_ok(root: Path) -> None:
+    """Live context.heating_curves passes schema."""
+    cfg = load_config(root / "schedule.yaml")
+    curves = (cfg.context or {}).get("heating_curves")
+    assert check_heating_curves(curves) == []
+    assert curves["climate.hc1"]["room_offset_k"] == 0
+    assert curves["climate.hc2"]["room_offset_k"] == -2
+
+
+def test_heating_curves_unknown_key(schedule_raw: dict, tmp_path: Path) -> None:
+    """Unknown heating_curves field fails config_schema."""
+    data = copy.deepcopy(schedule_raw)
+    data.setdefault("context", {})["heating_curves"] = {
+        "climate.hc1": {"design_supply_c": 46, "bogus": 1}
+    }
+    cfg = load_config(_write_tmp(tmp_path, data))
+    text = "\n".join(f.format() for f in validate(cfg))
+    assert "[builtin:config_schema]" in text
+    assert "unknown key 'bogus'" in text
+
+
+def test_heating_curves_non_numeric(schedule_raw: dict, tmp_path: Path) -> None:
+    """Non-numeric heating_curves value fails config_schema."""
+    data = copy.deepcopy(schedule_raw)
+    data.setdefault("context", {})["heating_curves"] = {
+        "climate.hc2": {"room_offset_k": "warm"}
+    }
+    cfg = load_config(_write_tmp(tmp_path, data))
+    text = "\n".join(f.format() for f in validate(cfg))
+    assert "must be numeric" in text

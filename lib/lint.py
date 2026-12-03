@@ -937,12 +937,20 @@ def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
         schema_findings,
     )
     from .collect import check_collect
+    from .config import check_heating_curves, climate_entities
 
     out: List[Finding] = []
     for msg in check_collect(
         cfg.collect or {}, known_specifiers=list(cfg.specifiers)
     ):
         out.append(Finding("builtin", "config_schema", "error", "collect", "-", msg))
+    for msg in check_heating_curves(
+        (cfg.context or {}).get("heating_curves"),
+        known_entities=climate_entities(cfg),
+    ):
+        out.append(
+            Finding("builtin", "config_schema", "error", "heating_curves", "-", msg)
+        )
     for msg in schema_findings(cfg):
         out.append(
             Finding("builtin", "config_schema", "error", "climate_profiles", "-", msg)

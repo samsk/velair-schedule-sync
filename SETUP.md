@@ -69,13 +69,20 @@ For each climate entity:
 
 - What does it heat: rooms, floor, which storey?
 - Type: underfloor (low temp, slow), radiators (high temp, fast), buffer
- tank, DHW, HVAC/air, pool, electric backstop.
+  tank, DHW, HVAC/air, pool, electric backstop.
 - Is it on the heat pump directly, through a mixer, or from a buffer?
 - Target comfort temperature, and the acceptable minimum when unused
- (setback). Different targets for workdays and weekends?
+  (setback). Different targets for workdays and weekends?
 - How fast does it respond (minutes vs hours)? How long does the room hold
- heat after it stops?
+  heat after it stops?
 - Any known cold or overheating problem today?
+- Heating curve on the controller (RC300 or similar): warm-end supply (°C),
+  design-end / cold outdoor supply (°C), max supply (°C), room influence
+  (K), room-value offset / posun priestorovej hodnoty (K, signed), and
+  design outdoor temperature if known. A buffer may only show a design
+  supply. Store under `context.heating_curves` per climate entity; mark
+  unknowns as assumptions. Positive room-value offset raises heat demand;
+  negative lowers it.
 
 ### Interactions between circuits
 

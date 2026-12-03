@@ -114,14 +114,24 @@ in view.
   alone — record variability and confounders in `data_used`.
 - Preserve whole-system handoffs and overlap rules before shifting load
   earlier in a window.
+- When repeated cold-night evidence shows a supply request the compressor
+  cannot reach (request still ~10 K above actual supply while the backup
+  e-heater runs) and the schedule setpoint is already modest, offer one
+  RC300 curve step before another schedule cut: design supply, max supply,
+  or room influence. One curve step per phase. The user changes the panel;
+  this tool only records the offer and outcome in `reviews` / `data_used`.
+  Read `context.heating_curves` first.
 
 ## Config layout (`schedule.yaml`)
 
 Start a new house from `schedule.example.yaml`.
 
 - `context` — human notes for the next run: `summary`, `tariff`,
-  `house`, `entity_roles`, `design_notes`, `data_used`, `expectations`.
-  Prose; not enforced by the script.
+  `house`, `entity_roles`, `design_notes`, `heating_curves`, `data_used`,
+  `expectations`. Prose except `heating_curves`, which `validate` checks
+  for known keys only (not used for control yet). `heating_curves` holds
+  per-circuit panel numbers: warm/design/max supply, room influence,
+  room-value offset (`room_offset_k`), design outdoor.
 - `specifiers` — named time windows (`start`, `end`, `days`). A string
   value is an alias. Low-tariff windows start with `LT_`.
 - `rules` — machine-checked constraints in two layers: `disable` (turn off

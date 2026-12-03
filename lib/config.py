@@ -112,6 +112,63 @@ def load_config(path: Path) -> ScheduleConfig:
     )
 
 
+# Optional per-circuit RC300 panel numbers under context.heating_curves.
+HEATING_CURVE_KEYS = frozenset(
+    {
+        "design_supply_c",
+        "supply_warm_c",
+        "supply_design_c",
+        "max_supply_c",
+        "room_influence_k",
+        "room_offset_k",
+        "design_outdoor_c",
+    }
+)
+
+
+def check_heating_curves(
+    curves: Any,
+    *,
+    known_entities: Optional[List[str]] = None,
+) -> List[str]:
+    """Validate context.heating_curves schema (keys only; unused at runtime).
+
+    Args:
+        curves: context.heating_curves value or None.
+        known_entities: Optional schedule/group climate ids for key checks.
+    Returns:
+        Error strings (empty if ok).
+    """
+    if curves is None:
+        return []
+    if not isinstance(curves, dict):
+        return ["context.heating_curves must be a mapping"]
+    known = set(known_entities or [])
+    errors: List[str] = []
+    for ent, block in curves.items():
+        key = str(ent)
+        if known and key not in known and not key.startswith("climate."):
+            errors.append(f"context.heating_curves.{key}: unknown entity")
+        if not isinstance(block, dict):
+            errors.append(f"context.heating_curves.{key}: must be a mapping")
+            continue
+        for field, value in block.items():
+            fname = str(field)
+            if fname not in HEATING_CURVE_KEYS:
+                errors.append(
+                    f"context.heating_curves.{key}: unknown key {fname!r}; "
+                    f"allowed {sorted(HEATING_CURVE_KEYS)}"
+                )
+                continue
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                errors.append(
+                    f"context.heating_curves.{key}.{fname}: must be numeric"
+                )
+    return errors
+
+
 def save_config(cfg: ScheduleConfig) -> None:
     """Write raw mapping back to disk.
 
