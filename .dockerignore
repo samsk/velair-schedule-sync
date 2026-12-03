@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!Dockerfile.windows
+!requirements-dev.txt
+!scripts/
+!scripts/install_windows_python.py

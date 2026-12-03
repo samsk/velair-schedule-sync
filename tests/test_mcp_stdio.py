@@ -6,11 +6,27 @@ import json
 import subprocess
 import sys
 import zipfile
+from io import BytesIO
 from pathlib import Path
 
 from lib.agent_tools import tool_defs
-from lib.mcp_stdio import _handle
+from lib.mcp_stdio import _handle, serve
 from scripts.pack import build
+
+
+def test_newline_stdio() -> None:
+    """Reply to standard MCP clients with one JSON object per line."""
+    incoming = BytesIO(
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+    )
+    outgoing = BytesIO()
+    assert serve(incoming, outgoing) == 0
+    hello, tools = map(json.loads, outgoing.getvalue().splitlines())
+    assert hello["id"] == 1
+    assert tools["id"] == 2
+    assert tools["result"]["tools"] == tool_defs()
 
 
 def _frame(obj: dict) -> str:

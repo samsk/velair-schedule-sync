@@ -21,22 +21,30 @@ you say so.
   so they do not fight over the heat pump.
 - Store every circuit and the safety rules in one file.
 - Refuse to push a live schedule unless you run that command yourself.
-- Run as one Python file on Windows, Mac, or Linux, with no Docker and no
-  extra packages.
+- Run as one download: a Windows executable with no Python install, or a
+  portable Python file. Neither needs Docker or extra packages.
 
 ## What you need
 
 - Home Assistant with [Velair](https://github.com/cgonfer/velair) (or
   Climate Scheduler)
 - Claude Desktop or Claude Code
-- Python 3.12 on your computer
-- The file `velair-schedule-sync.py` (same file on every OS)
+- **Windows 10 or 11 (x64):** `velair-schedule-sync.exe`, no Python needed.
+- **Mac, Linux, or Windows with Python:** `velair-schedule-sync.py` and
+  Python 3.12.
 
 ## Setup
 
-1. Save `velair-schedule-sync.py` in a folder you will keep (for example
-   `Documents/velair`).
-2. In that folder run:
+1. Save your download in a folder you will keep, such as `Documents/velair`.
+   The Windows executable is unsigned, so SmartScreen may show a warning.
+2. Open a terminal in that folder. For the Windows executable, run this
+   in PowerShell:
+
+   ```powershell
+   .\velair-schedule-sync.exe init
+   ```
+
+   For the Python download, run:
 
    ```bash
    python velair-schedule-sync.py init
@@ -51,28 +59,31 @@ you say so.
    ```
 4. Point Claude at the file (no token in this config).
 
-   Claude Desktop — path differs per OS:
+   For the Windows executable, use this Claude Desktop configuration:
 
    ```json
    {
      "mcpServers": {
        "velair": {
-         "command": "python",
-         "args": ["C:/path/to/velair-schedule-sync.py", "mcp"]
+         "command": "C:/path/to/velair-schedule-sync.exe",
+         "args": ["mcp"]
        }
      }
    }
    ```
 
-   On Linux or Mac use a POSIX path instead of `C:/...`.
+   For the Python download, set `command` to the absolute path to Python
+   3.12 and `args` to `["/path/to/velair-schedule-sync.py", "mcp"]`.
 
-   Claude Code:
+   For Claude Code, run the line for your download:
 
    ```bash
+   claude mcp add velair -- "C:/path/to/velair-schedule-sync.exe" mcp
    claude mcp add velair -- python /path/to/velair-schedule-sync.py mcp
    ```
 5. Ask Claude to read `AGENTS.md` and help tune the schedule.
-6. When you agree with a dry-run, you push it yourself:
+6. When you agree with a dry-run, push it yourself. In PowerShell, run
+   `.\velair-schedule-sync.exe apply --yes`. For the Python download, run:
 
    ```bash
    python velair-schedule-sync.py apply --yes
@@ -88,16 +99,18 @@ automations; named low-tariff windows; linters; and an AI loop through
 
 ## For developers
 
-Source of truth for code is `sync.py` + `lib/`. The release artifact is a
-platform-neutral zipapp (pure Python + text only):
+Source of truth for code is `sync.py` + `lib/`. Build the releases with:
 
 ```bash
-python scripts/pack.py
-# -> dist/velair-schedule-sync.py
+make pack          # dist/velair-schedule-sync.py
+make pack-windows  # dist/velair-schedule-sync.exe
 ```
 
-`make` / Docker Compose is for tests and an optional local Home
-Assistant only:
+The Windows build runs Windows Python and PyInstaller under Wine in an
+x86-64 Linux container. The first build downloads the toolchain;
+subsequent builds reuse cached layers. End users do not need Wine.
+
+Docker Compose also runs the maintainer checks:
 
 ```bash
 make build

@@ -1,0 +1,12 @@
+services:
+  windows:
+    build:
+      context: .
+      dockerfile: Dockerfile.windows
+    platform: linux/amd64
+    volumes:
+      - .:/src
+    entrypoint:
+      - /usr/lib/wine/wine64
+      - /opt/windows-python/python.exe
+    command: ["scripts/pack_windows.py"]

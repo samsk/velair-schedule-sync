@@ -1,0 +1,15 @@
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends wine64 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY scripts/install_windows_python.py /tmp/install_windows_python.py
+RUN python /tmp/install_windows_python.py \
+    && python -m pip install --only-binary=:all: --platform win_amd64 \
+       --python-version 3.12 --target /opt/windows-python/Lib/site-packages \
+       pyinstaller==6.22.3 pywin32-ctypes==0.2.3 pefile==2024.8.26 \
+       tzdata==2026.6
+
+ENV WINEDEBUG=-all WINEARCH=win64 WINEPREFIX=/tmp/velair-wine
+WORKDIR /src

@@ -6,11 +6,12 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 COMPOSE_BIN := $(shell docker compose version >/dev/null 2>&1 && echo docker compose || echo /usr/local/bin/docker-compose)
 COMPOSE := $(COMPOSE_BIN) -f $(ROOT)/compose.yaml --project-directory $(ROOT)
 COMPOSE_HA := $(COMPOSE) -f $(ROOT)/compose.ha.yaml --profile ha
+COMPOSE_WIN := $(COMPOSE_BIN) -f $(ROOT)/compose.windows.yaml --project-directory $(ROOT)
 RUN := $(COMPOSE) run --rm --volume $(ROOT):/app velair
 PYTEST := $(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair -m pytest
 ARGS ?=
 
-.PHONY: help build pack validate show compare test backup restore apply apply-yes collect thermal forecast fixtures check ha-up ha-down test-ha
+.PHONY: help build pack pack-windows validate show compare test backup restore apply apply-yes collect thermal forecast fixtures check ha-up ha-down test-ha
 
 help: ## list targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?##' $(MAKEFILE_LIST) | \
@@ -21,6 +22,9 @@ build: ## build image
 
 pack: ## build platform-neutral zipapp dist/velair-schedule-sync.py
 	$(COMPOSE) run --rm --volume $(ROOT):/app --entrypoint python velair scripts/pack.py
+
+pack-windows: ## build standalone Windows x64 executable
+	$(COMPOSE_WIN) run --rm --build -T windows
 
 validate: ## lint schedule offline
 	$(RUN) validate $(ARGS)

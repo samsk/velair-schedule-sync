@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 import zipfile
 from pathlib import Path
-from typing import Optional
 
 # Source-tree root when running from a checkout (lib/paths.py -> repo).
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -15,9 +14,10 @@ def app_dir() -> Path:
     """Directory that holds schedule.yaml and .env.
 
     Returns:
-        Path next to the running script or zipapp.
+        Path next to the script, zipapp, or executable.
     """
-    return Path(sys.argv[0]).resolve().parent
+    entry = sys.executable if getattr(sys, "frozen", False) else sys.argv[0]
+    return Path(entry).resolve().parent
 
 
 def bundled_text(name: str) -> str:
@@ -28,6 +28,8 @@ def bundled_text(name: str) -> str:
     Returns:
         File text.
     """
+    if getattr(sys, "frozen", False):
+        return (Path(getattr(sys, "_MEIPASS")) / name).read_text(encoding="utf-8")
     argv0 = Path(sys.argv[0]).resolve()
     if zipfile.is_zipfile(argv0):
         with zipfile.ZipFile(argv0) as zf:

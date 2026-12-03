@@ -6,6 +6,23 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Standalone Windows x64 executable (`make pack-windows`), built under
+  Wine with Docker Compose. No Python installation needed on Windows.
+- README Windows setup: `.exe` init, Claude Desktop / Claude Code config,
+  SmartScreen note.
+
+### Changed
+
+- Frozen exe house paths use `sys.executable`; bundled docs use
+  `sys._MEIPASS`.
+- `make pack-windows` uses the Compose binary fallback so `sudo make`
+  still works without the Docker Compose plugin.
+- MCP stdio accepts newline-delimited JSON (and still Content-Length).
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
 - Platform-neutral zipapp `dist/velair-schedule-sync.py` (`python
   scripts/pack.py` / `make pack`): pure Python only, vendored PyYAML,
   stdlib MCP stdio server (`mcp` command) and `init`.
@@ -14,28 +31,6 @@ All notable changes to this project are documented in this file.
   live-apply guards.
 - README rewritten for non-technical setup (goal, goals list, Claude
   Desktop / Claude Code).
-
-### Changed
-
-- Recorder statistics use the stdlib websocket client; the `websockets`
-  package is removed. App runtime needs no pip packages; pytest lives in
-  `requirements-dev.txt`.
-- House paths resolve beside `sys.argv[0]` so the zipapp reads
-  `schedule.yaml` / `.env` next to the downloaded file.
-- Managed automations always get HA labels `managed` and `velair-sync`
-  (plus any yaml `labels`).
-- `season_select` copies `sensor.velair_profile` onto `select.velair_mode`
-  (profile state + 15 min poll). Outdoor bands hold through mild afternoons
-  while the daily forecast low stays at or below the threshold.
-- Sun-exposed outdoor bias uses Forecast.Solar "power now" for the same
-  face as the sensor (not `sun.sun`).
-- SETUP asks for RC300 heating curves; AGENTS offers one panel curve step
-  before another schedule cut when supply request stays unreachable.
-- `context.heating_curves` schema (including `room_offset_k`) checked by
-  validate; values are documented only, not used for control yet.
-
-### Added
-
 - `helpers` block: managed season binaries, `sensor.velair_outdoor_effective`,
   one `binary_sensor.velair_band_<key>` per outdoor climate profile, and
   `sensor.velair_profile` enum (labels `managed` + `velair-sync`).
@@ -74,6 +69,25 @@ All notable changes to this project are documented in this file.
   reserved mode names, and priority rules.
 - Backup records profiles, modes, and active profile ids.
 - AGENTS.md guidance for seasonal profile tuning.
+
+### Changed
+
+- Recorder statistics use the stdlib websocket client; the `websockets`
+  package is removed. App runtime needs no pip packages; pytest lives in
+  `requirements-dev.txt`.
+- House paths resolve beside `sys.argv[0]` so the zipapp reads
+  `schedule.yaml` / `.env` next to the downloaded file.
+- Managed automations always get HA labels `managed` and `velair-sync`
+  (plus any yaml `labels`).
+- `season_select` copies `sensor.velair_profile` onto `select.velair_mode`
+  (profile state + 15 min poll). Outdoor bands hold through mild afternoons
+  while the daily forecast low stays at or below the threshold.
+- Sun-exposed outdoor bias uses Forecast.Solar "power now" for the same
+  face as the sensor (not `sun.sun`).
+- SETUP asks for RC300 heating curves; AGENTS offers one panel curve step
+  before another schedule cut when supply request stays unreachable.
+- `context.heating_curves` schema (including `room_offset_k`) checked by
+  validate; values are documented only, not used for control yet.
 
 ## [0.2.0] - 2026-11-17
 
