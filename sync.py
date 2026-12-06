@@ -752,6 +752,156 @@ def _apply_climate_profiles(
     return 0
 
 
+def _heat_hours_base_c(cfg: ScheduleConfig) -> Optional[float]:
+    """Read collect.heat_hours.base_c when set.
+
+    Args:
+        cfg: Config.
+    Returns:
+        Base temperature or None.
+    """
+    block = (cfg.collect or {}).get("heat_hours")
+    if not isinstance(block, dict) or block.get("base_c") is None:
+        return None
+    return float(block["base_c"])
+
+
+def _print_heat_hours_diff(cfg: ScheduleConfig) -> None:
+    """Print heat-hours diff vs baseline, or a hint if missing.
+
+    Args:
+        cfg: Config.
+    """
+    from lib.heat_hours import (
+        baseline_to_stats,
+        compute,
+        default_baseline_path,
+        diff,
+        format_diff,
+        load_baseline,
+    )
+
+    base_c = _heat_hours_base_c(cfg)
+    if base_c is None:
+        print("heat-hours: set collect.heat_hours.base_c to enable")
+        return
+    path = default_baseline_path(root())
+    baseline = load_baseline(path)
+    if baseline is None:
+        print("heat-hours: no baseline; run heat-hours --record")
+        return
+    if abs(float(baseline.get("base_c")) - base_c) > 1e-9:
+        print("heat-hours: baseline base_c differs; run heat-hours --record")
+        return
+    current = compute(cfg, base_c)
+    old = baseline_to_stats(baseline)
+    rows = diff(old, current)
+    print(
+        format_diff(
+            rows,
+            recorded=str(baseline.get("recorded") or "?"),
+            source=str(baseline.get("source") or "?"),
+            new_data=current,
+            old_data=old,
+        ),
+        end="",
+    )
+
+
+def _record_heat_hours(cfg: ScheduleConfig, source: str) -> None:
+    """Write heat-hours baseline from the current schedule.
+
+    Args:
+        cfg: Config.
+        source: manual or apply.
+    """
+    from lib.heat_hours import compute, default_baseline_path, save_baseline
+
+    base_c = _heat_hours_base_c(cfg)
+    if base_c is None:
+        print("heat-hours: skipped record (set collect.heat_hours.base_c)")
+        return
+    path = default_baseline_path(root())
+    save_baseline(path, compute(cfg, base_c), base_c, source)
+    print(f"heat-hours baseline: {path}")
+
+
+def cmd_heat_hours(args: argparse.Namespace) -> int:
+    """Print or record schedule heat-hours.
+
+    Args:
+        args: CLI args.
+    Returns:
+        Exit code.
+    """
+    from lib.heat_hours import (
+        baseline_to_stats,
+        compute,
+        default_baseline_path,
+        diff,
+        format_diff,
+        format_table,
+        load_baseline,
+        save_baseline,
+    )
+
+    if args.diff and args.record:
+        print("use only one of --diff and --record", file=sys.stderr)
+        return 2
+    cfg = _cfg(args.config)
+    base_c = _heat_hours_base_c(cfg)
+    if base_c is None:
+        print("set collect.heat_hours.base_c", file=sys.stderr)
+        return 1
+    path = Path(args.baseline) if args.baseline else default_baseline_path(root())
+    try:
+        current = compute(cfg, base_c, mode=args.mode, key=args.entity)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.record:
+        save_baseline(path, current, base_c, "manual")
+        print(f"heat-hours baseline: {path}")
+        print(format_table(current, base_c), end="")
+        return 0
+    if args.diff:
+        baseline = load_baseline(path)
+        if baseline is None:
+            print("no baseline; run heat-hours --record", file=sys.stderr)
+            return 1
+        if abs(float(baseline.get("base_c")) - base_c) > 1e-9:
+            print(
+                "baseline base_c differs; run heat-hours --record",
+                file=sys.stderr,
+            )
+            return 1
+        old = baseline_to_stats(baseline)
+        # Restrict old to the same modes/keys as current for a focused diff.
+        old_f = {
+            m: {
+                k: days
+                for k, days in keys.items()
+                if k in (current.get(m) or {})
+            }
+            for m, keys in old.items()
+            if m in current
+        }
+        rows = diff(old_f, current)
+        print(
+            format_diff(
+                rows,
+                recorded=str(baseline.get("recorded") or "?"),
+                source=str(baseline.get("source") or "?"),
+                new_data=current,
+                old_data=old_f,
+            ),
+            end="",
+        )
+        return 0
+    print(format_table(current, base_c), end="")
+    return 0
+
+
 def cmd_apply(args: argparse.Namespace) -> int:
     """Apply schedule to Climate Scheduler.
 
@@ -768,6 +918,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     if errors:
         print("validate failed; abort apply")
         return 1
+    _print_heat_hours_diff(cfg)
     if args.profile and cfg.climate_profiles:
         print("NOTE: --profile skips climate_profiles push")
 
@@ -789,7 +940,13 @@ def cmd_apply(args: argparse.Namespace) -> int:
         print(f"backup: {path}")
 
     if _uses_velair(client):
-        return _apply_velair(cfg, client, dry, args.profile)
+        code = _apply_velair(cfg, client, dry, args.profile)
+        if code == 0 and not dry:
+            if args.profile:
+                print("heat-hours: skipped record (--profile overlay)")
+            else:
+                _record_heat_hours(cfg, "apply")
+        return code
 
     try:
         existing_groups = cs_api.list_groups(client)
@@ -859,6 +1016,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
     if not dry:
         cs_api.sync_all(client)
+        if args.profile:
+            print("heat-hours: skipped record (--profile overlay)")
+        else:
+            _record_heat_hours(cfg, "apply")
 
     print("0 writes" if dry else f"writes={client.writes}")
     return 0
@@ -2167,6 +2328,21 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--since", required=True)
     c.add_argument("--dry-run", action="store_true")
     c.set_defaults(func=cmd_collect)
+
+    hh = sub.add_parser(
+        "heat-hours",
+        help="Schedule heat-hours / degree-hours per mode and day",
+    )
+    hh.add_argument("--mode", default=None, help="default or climate profile key")
+    hh.add_argument("--entity", default=None, help="schedule key filter")
+    hh.add_argument("--diff", action="store_true", help="diff vs baseline")
+    hh.add_argument("--record", action="store_true", help="write baseline")
+    hh.add_argument(
+        "--baseline",
+        default=None,
+        help="baseline file (default backups/heat_hours.yaml)",
+    )
+    hh.set_defaults(func=cmd_heat_hours)
 
     th = sub.add_parser("thermal", help="Fit UA and cool-down tau (read-only)")
     th.add_argument("--since", required=True)

@@ -10,6 +10,14 @@ All notable changes to this project are documented in this file.
   Wine with Docker Compose. No Python installation needed on Windows.
 - README Windows setup: `.exe` init, Claude Desktop / Claude Code config,
   SmartScreen note.
+- User linters `min_temp_at` / `max_temp_at` (clocks or specifier tokens,
+  optional `climate_profile`, optional `severity: warn`).
+- Hybrid `climate_profiles`: hold `zones` plus offset `entities` in one
+  profile (no shared keys).
+- Climate profile `patch` (`disable` / `override` on Default) and
+  `schedules` (own week); hold and offset stay as shortcuts.
+- `heat-hours` command with baseline diff (`--diff` / `--record`), apply
+  dry-run print + record-on-apply, MCP tool, and `collect.heat_hours.base_c`.
 
 ### Changed
 
@@ -18,6 +26,12 @@ All notable changes to this project are documented in this file.
 - `make pack-windows` uses the Compose binary fallback so `sudo make`
   still works without the Docker Compose plugin.
 - MCP stdio accepts newline-delimited JSON (and still Content-Length).
+- AGENTS/SETUP default agents to host `python3 sync.py`, zipapp, or
+  `.exe` for collect and day-to-day sync; `make` stays maintainer Docker
+  only.
+- AGENTS: priority order (target, no overheat, cost/COP/LT); heat-hour
+  deltas must come from `heat-hours --diff`; changes that endanger the
+  target need explain + user confirm.
 
 ## [0.3.0] - 2026-12-03
 

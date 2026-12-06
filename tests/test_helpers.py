@@ -199,5 +199,5 @@ def test_build_helpers_includes_bands(cfg: ScheduleConfig) -> None:
     assert "sensor.velair_outdoor_effective" in ids
     assert "sensor.velair_profile" in ids
     cold = next(s for s in specs if s.entity_id == "binary_sensor.velair_band_cold")
-    assert "<= -5.0" in cold.state
+    assert "<= -1.0" in cold.state
     assert "velair_outdoor_effective" in cold.state

@@ -923,6 +923,182 @@ def lint_forbid_node_keys(cfg: ScheduleConfig, rule: Dict[str, Any]) -> List[Fin
     return out
 
 
+def _rule_temp_map(
+    rule: Dict[str, Any], key: str, entities: Sequence[str]
+) -> Dict[str, float]:
+    """Expand a scalar or per-entity temp map from a rule.
+
+    Args:
+        rule: User rule dict.
+        key: Field name (min_c or max_c).
+        entities: Entity ids.
+    Returns:
+        Entity -> threshold.
+    """
+    raw = rule.get(key)
+    if isinstance(raw, dict):
+        return {str(k): float(v) for k, v in raw.items()}
+    if raw is None:
+        return {}
+    val = float(raw)
+    return {e: val for e in entities}
+
+
+def _resolve_at_tokens(
+    cfg: ScheduleConfig, tokens: Sequence[str], day: str
+) -> List[Tuple[str, int]]:
+    """Resolve clock/specifier tokens that cover a day.
+
+    Args:
+        cfg: Config.
+        tokens: Time tokens.
+        day: mon..sun.
+    Returns:
+        List of (token, minutes). Skip tokens whose specifier misses the day.
+    """
+    from .resolve import resolve_token
+
+    out: List[Tuple[str, int]] = []
+    for token in tokens:
+        try:
+            minutes, _ = resolve_token(cfg, str(token), day, for_schedule=True)
+        except ValueError:
+            continue
+        out.append((str(token), minutes))
+    return out
+
+
+def _nodes_for_temp_at_rule(
+    cfg: ScheduleConfig, entity: str, day: str, climate_profile: Optional[str]
+) -> List[ResolvedNode]:
+    """Resolve Default or climate-profile nodes for a temp-at rule.
+
+    Args:
+        cfg: Config.
+        entity: Schedule key.
+        day: Day.
+        climate_profile: Profile key or None for Default.
+    Returns:
+        Resolved nodes.
+    """
+    if climate_profile:
+        from .climate_profiles import resolve_climate_profile_day
+
+        return resolve_climate_profile_day(cfg, climate_profile, entity, day)
+    return resolve_day_nodes(cfg, entity, day)
+
+
+def lint_min_temp_at(cfg: ScheduleConfig, rule: Dict[str, Any]) -> List[Finding]:
+    """User min_temp_at: effective setpoint must be at least min_c at clocks.
+
+    Args:
+        cfg: Config.
+        rule: Rule dict with entities, at, min_c, optional climate_profile/severity.
+    Returns:
+        Findings.
+    """
+    rid = rule.get("id", "min_temp_at")
+    severity = str(rule.get("severity") or "error")
+    climate_profile = rule.get("climate_profile")
+    entities = [str(e) for e in (rule.get("entities") or [])]
+    tokens = list(rule.get("at") or [])
+    thresholds = _rule_temp_map(rule, "min_c", entities)
+    out: List[Finding] = []
+    for ent in entities:
+        if ent not in cfg.schedules:
+            continue
+        thr = thresholds.get(ent)
+        if thr is None:
+            continue
+        for day in DAYS:
+            try:
+                nodes = _nodes_for_temp_at_rule(cfg, ent, day, climate_profile)
+            except Exception as exc:
+                out.append(
+                    Finding(
+                        "user",
+                        rid,
+                        severity,
+                        ent,
+                        day,
+                        str(exc),
+                    )
+                )
+                continue
+            timeline = _effective_temp_timeline(nodes)
+            for token, minutes in _resolve_at_tokens(cfg, tokens, day):
+                t = _temp_at(timeline, minutes)
+                if t is None or t + 1e-6 < thr:
+                    clock = f"{minutes // 60:02d}:{minutes % 60:02d}"
+                    shown = "off" if t is None else str(t)
+                    out.append(
+                        Finding(
+                            "user",
+                            rid,
+                            severity,
+                            ent,
+                            day,
+                            f"temp {shown} < {thr} at {token} ({clock})",
+                        )
+                    )
+    return out
+
+
+def lint_max_temp_at(cfg: ScheduleConfig, rule: Dict[str, Any]) -> List[Finding]:
+    """User max_temp_at: effective setpoint must be at most max_c at clocks.
+
+    Args:
+        cfg: Config.
+        rule: Rule dict with entities, at, max_c, optional climate_profile/severity.
+    Returns:
+        Findings.
+    """
+    rid = rule.get("id", "max_temp_at")
+    severity = str(rule.get("severity") or "error")
+    climate_profile = rule.get("climate_profile")
+    entities = [str(e) for e in (rule.get("entities") or [])]
+    tokens = list(rule.get("at") or [])
+    thresholds = _rule_temp_map(rule, "max_c", entities)
+    out: List[Finding] = []
+    for ent in entities:
+        if ent not in cfg.schedules:
+            continue
+        thr = thresholds.get(ent)
+        if thr is None:
+            continue
+        for day in DAYS:
+            try:
+                nodes = _nodes_for_temp_at_rule(cfg, ent, day, climate_profile)
+            except Exception as exc:
+                out.append(
+                    Finding(
+                        "user",
+                        rid,
+                        severity,
+                        ent,
+                        day,
+                        str(exc),
+                    )
+                )
+                continue
+            timeline = _effective_temp_timeline(nodes)
+            for token, minutes in _resolve_at_tokens(cfg, tokens, day):
+                t = _temp_at(timeline, minutes)
+                if t is not None and t > thr + 1e-6:
+                    clock = f"{minutes // 60:02d}:{minutes % 60:02d}"
+                    out.append(
+                        Finding(
+                            "user",
+                            rid,
+                            severity,
+                            ent,
+                            day,
+                            f"temp {t} > {thr} at {token} ({clock})",
+                        )
+                    )
+    return out
+
+
 def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
     """Validate collect and automation schema.
 
@@ -1238,6 +1414,10 @@ def validate(
             findings.extend(lint_no_overlap_above(cfg, rule))
         elif rtype == "forbid_node_keys":
             findings.extend(lint_forbid_node_keys(cfg, rule))
+        elif rtype == "min_temp_at":
+            findings.extend(lint_min_temp_at(cfg, rule))
+        elif rtype == "max_temp_at":
+            findings.extend(lint_max_temp_at(cfg, rule))
 
     if strict:
         for f in findings:

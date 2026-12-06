@@ -236,6 +236,36 @@ def apply_dry_run(*, profile: Optional[str] = None) -> str:
     )
 
 
+def heat_hours(
+    *,
+    diff: bool = True,
+    record: bool = False,
+    mode: Optional[str] = None,
+    entity: Optional[str] = None,
+) -> str:
+    """Compute or diff schedule heat-hours.
+
+    Args:
+        diff: Diff against baseline when true.
+        record: Write baseline when true.
+        mode: Optional mode filter.
+        entity: Optional schedule key filter.
+    Returns:
+        Command output.
+    """
+    return _capture(
+        lambda: sync_mod.cmd_heat_hours(
+            _ns(
+                mode=mode,
+                entity=entity,
+                diff=diff,
+                record=record,
+                baseline=None,
+            )
+        )
+    )
+
+
 def tool_defs() -> List[Dict[str, Any]]:
     """MCP tools/list payload.
 
@@ -352,6 +382,19 @@ def tool_defs() -> List[Dict[str, Any]]:
                 "properties": {"profile": {"type": "string"}},
             },
         },
+        {
+            "name": "heat_hours",
+            "description": "Schedule heat-hours / degree-hours; diff defaults true",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "diff": {"type": "boolean", "default": True},
+                    "record": {"type": "boolean", "default": False},
+                    "mode": {"type": "string"},
+                    "entity": {"type": "string"},
+                },
+            },
+        },
     ]
 
 
@@ -406,4 +449,11 @@ def call_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
         )
     if name == "apply":
         return apply_dry_run(profile=args.get("profile"))
+    if name == "heat_hours":
+        return heat_hours(
+            diff=bool(args.get("diff", True)),
+            record=bool(args.get("record", False)),
+            mode=args.get("mode"),
+            entity=args.get("entity"),
+        )
     return f"error: unknown tool {name!r}"

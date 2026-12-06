@@ -108,6 +108,13 @@ rules:
     automations:
     - name: dhw_charge
       duration_minutes: 45
+  - id: morning_floor
+    type: min_temp_at
+    entities: [climate.floor]
+    at: [LT_workday-0:15, LT_weekend-0:15]
+    min_c: 21.5
+    severity: warn
+    reason: morning target; do not empty night LT to cut e-heater
 reviews: []
 schedules:
   climate.buffer:
@@ -228,7 +235,9 @@ schedules:
 profiles: {}
 # Optional Velair seasonal profiles. schedules stay Default; Home Assistant
 # selects select.velair_mode by priority. Off season must be highest.
-# Hold form uses zones; offset form uses from: default + offset_c + entities.
+# One form per key: zones (hold), from+offset_c+entities, patch
+# (disable/override on Default), or schedules (own week). Hybrid mixes forms
+# across keys (no shared keys).
 climate_profiles:
   off_season:
     mode: Off season
@@ -248,6 +257,23 @@ climate_profiles:
       for_minutes: 120
     zones:
       climate.buffer: {temp: 10, hvac_mode: heat}
+    # patch drops early-night floor charge; keep a short LT tail + day hold
+    patch:
+      climate.floor:
+        weekday:
+          disable:
+          - {from: LT+1:00, to: LT+6:00}
+          override:
+          - {time: midday.start, temp: 21.5}
+        weekend:
+          disable:
+          - {from: LT_weekend_morning.start, to: LT_weekend_morning+4:00}
+          - {time: midday.end}
+          override:
+          - {time: midday.start, temp: 21.5}
+    # schedules:  # own week when a patch would be longer than the week
+    #   climate.floor: {mode: 5/2, weekday: [...], weekend: [...]}
+
 scheduler:
   status_sensor: sensor.heating_scheduler_scheduler_status
   paused_state: paused
@@ -276,6 +302,9 @@ collect:
     kwh_per_hdh:
       num: consumed_kwh
       den: hdh
+  # Threshold for `heat-hours` / degree-hours (no code default).
+  heat_hours:
+    base_c: 15.5
   # Optional overrides for `make compare` (defaults: climate entity attrs).
   compare:
     climate.radiators:

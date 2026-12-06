@@ -90,14 +90,11 @@ def test_missing_midnight(schedule_raw: dict, tmp_path: Path) -> None:
 
 
 def test_dhw_overlap(schedule_raw: dict, tmp_path: Path) -> None:
-    """DHW trigger during hc2 boost fails overlap rule."""
+    """DHW trigger during hc2 midday boost fails overlap rule."""
     data = copy.deepcopy(schedule_raw)
-    # Live peak is 20.5 (not above the overlap threshold); raise it for this test.
-    for node in data["schedules"]["climate.hc2"]["weekday"]:
-        if node.get("time") == "LT+4:15":
-            node["temp"] = 21.0
+    # Midday 21.5 is above the overlap threshold; put DHW on top of it.
     data["automations"]["tuv_charge"]["triggers"] = [
-        {"at": "LT+4:15", "weekday": ["mon", "tue", "wed", "thu", "fri"]},
+        {"at": "midday.start", "weekday": ["mon", "tue", "wed", "thu", "fri"]},
         {"at": "LT_weekend_morning+3:00", "weekday": ["sat", "sun"]},
         {"at": "LT_weekend_afternoon+0:05", "weekday": ["sat", "sun"]},
     ]
@@ -168,3 +165,59 @@ def test_heating_curves_non_numeric(schedule_raw: dict, tmp_path: Path) -> None:
     cfg = load_config(_write_tmp(tmp_path, data))
     text = "\n".join(f.format() for f in validate(cfg))
     assert "must be numeric" in text
+
+
+def test_min_temp_at_warns_empty_night(schedule_raw: dict, tmp_path: Path) -> None:
+    """Weekend hc3 at 15.5 through morning LT fails morning_hc3_weekend."""
+    data = copy.deepcopy(schedule_raw)
+    data["schedules"]["climate.hc3"]["weekend"] = [
+        {"time": "00:00", "temp": 15.5, "hvac_mode": "heat"},
+        {"time": "midday.start", "temp": 21, "hvac_mode": "heat"},
+        {"time": "midday.end", "temp": 15.5, "hvac_mode": "heat"},
+    ]
+    data["rules"]["user"] = [
+        r
+        for r in (data.get("rules") or {}).get("user") or []
+        if r.get("id") != "morning_hc3_weekend"
+    ] + [
+        {
+            "id": "morning_hc3_weekend",
+            "type": "min_temp_at",
+            "entities": ["climate.hc3"],
+            "at": ["LT_weekend_morning-0:15"],
+            "min_c": 21.5,
+            "severity": "warn",
+            "reason": "test",
+        }
+    ]
+    cfg = load_config(_write_tmp(tmp_path, data))
+    text = "\n".join(f.format() for f in validate(cfg))
+    assert "[user:morning_hc3_weekend]" in text
+    assert "climate.hc3 sat" in text or "climate.hc3 sun" in text
+
+
+def test_min_temp_at_cold_profile_clock(root: Path) -> None:
+    """Cold morning_hc3_cold_weekday checks the patched week, not Default."""
+    cfg = load_config(root / "schedule.yaml")
+    findings = validate(cfg, strict=True)
+    cold = [f for f in findings if f.rule_id == "morning_hc3_cold_weekday"]
+    assert cold == [], "\n".join(f.format() for f in cold)
+
+
+def test_cold_patch_morning_rule_reads_patched_day(
+    schedule_raw: dict, tmp_path: Path
+) -> None:
+    """Cold min_temp_at passes on the patched 21.5 and fails if the tail is cut."""
+    data = copy.deepcopy(schedule_raw)
+    cfg = load_config(_write_tmp(tmp_path, data))
+    ok = [f for f in validate(cfg, strict=True) if f.rule_id == "morning_hc3_cold_weekday"]
+    assert ok == []
+    # Drop the 05:00 tail node too; morning rule at 05:45 must fail.
+    data["climate_profiles"]["cold"]["patch"]["climate.hc3"]["weekday"]["disable"] = [
+        {"from": "LT+1:00", "to": "LT.end"}
+    ]
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_cfg = load_config(_write_tmp(bad_dir, data))
+    text = "\n".join(f.format() for f in validate(bad_cfg))
+    assert "[user:morning_hc3_cold_weekday]" in text

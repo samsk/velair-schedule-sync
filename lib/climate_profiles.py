@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .config import ScheduleConfig
 from .resolve import (
     DAYS,
     ResolvedNode,
     _snap_temp,
+    day_block_key,
     nodes_to_cs_payload,
     resolve_day_nodes,
+    resolve_schedule_day,
+    resolve_token,
 )
 from .velair_api import DAY_NAME, node_to_block
 
@@ -33,11 +36,13 @@ class ClimateProfileSpec:
         mode: Visible Velair mode name.
         priority: Descending select priority.
         when: Condition mapping.
-        kind: hold or offset.
+        kind: hold, offset, patch, schedule, or hybrid (more than one form).
         zones: Hold temps by schedule key.
         offset_c: Offset for derived week.
         entities: Schedule keys for offset profile.
         for_minutes: Outdoor stability delay.
+        patch: Per-key Default patches (disable / override).
+        schedules: Own-week schedule dicts by key.
     """
 
     key: str
@@ -49,6 +54,8 @@ class ClimateProfileSpec:
     offset_c: Optional[float] = None
     entities: Optional[List[str]] = None
     for_minutes: int = 1
+    patch: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    schedules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def expand_schedule_key(cfg: ScheduleConfig, key: str) -> List[str]:
@@ -96,48 +103,95 @@ def parse_climate_profiles(cfg: ScheduleConfig) -> List[ClimateProfileSpec]:
             raise ValueError(f"climate_profiles.{key}: missing when")
         has_zones = "zones" in block
         has_offset = block.get("from") == "default" or "offset_c" in block
-        if has_zones and has_offset:
-            raise ValueError(f"climate_profiles.{key}: hold and offset together")
+        has_patch = "patch" in block
+        has_schedules = "schedules" in block
+        zones: Dict[str, Dict[str, Any]] = {}
         if has_zones:
             zones = dict(block.get("zones") or {})
             if not zones:
                 raise ValueError(f"climate_profiles.{key}: empty zones")
-            out.append(
-                ClimateProfileSpec(
-                    key=str(key),
-                    mode=mode,
-                    priority=priority,
-                    when=when,
-                    kind="hold",
-                    zones=zones,
-                    for_minutes=int(when.get("for_minutes") or 1),
-                )
+        offset_c: Optional[float] = None
+        entities: Optional[List[str]] = None
+        if has_offset:
+            if block.get("from") != "default":
+                raise ValueError(f"climate_profiles.{key}: from must be default")
+            offset_c = float(block["offset_c"])
+            if offset_c >= 0:
+                raise ValueError(f"climate_profiles.{key}: offset_c must be negative")
+            entities = [str(e) for e in (block.get("entities") or [])]
+            if not entities:
+                raise ValueError(f"climate_profiles.{key}: empty entities")
+        patch: Dict[str, Dict[str, Any]] = {}
+        if has_patch:
+            raw_patch = block.get("patch")
+            if not isinstance(raw_patch, dict) or not raw_patch:
+                raise ValueError(f"climate_profiles.{key}: empty patch")
+            for sched_key, mapping in raw_patch.items():
+                if not isinstance(mapping, dict):
+                    raise ValueError(
+                        f"climate_profiles.{key}: patch.{sched_key} must be a mapping"
+                    )
+                patch[str(sched_key)] = dict(mapping)
+        schedules: Dict[str, Dict[str, Any]] = {}
+        if has_schedules:
+            raw_sched = block.get("schedules")
+            if not isinstance(raw_sched, dict) or not raw_sched:
+                raise ValueError(f"climate_profiles.{key}: empty schedules")
+            for sched_key, mapping in raw_sched.items():
+                if not isinstance(mapping, dict):
+                    raise ValueError(
+                        f"climate_profiles.{key}: schedules.{sched_key} "
+                        "must be a mapping"
+                    )
+                schedules[str(sched_key)] = dict(mapping)
+        owners: Dict[str, str] = {}
+        for form_name, keys in (
+            ("zones", list(zones)),
+            ("offset", list(entities or [])),
+            ("patch", list(patch)),
+            ("schedules", list(schedules)),
+        ):
+            for sched_key in keys:
+                if sched_key in owners:
+                    raise ValueError(
+                        f"climate_profiles.{key}: {sched_key} in both "
+                        f"{owners[sched_key]} and {form_name}"
+                    )
+                owners[sched_key] = form_name
+        if not owners:
+            raise ValueError(
+                f"climate_profiles.{key}: need zones, patch, schedules, "
+                "or from:default"
             )
-            continue
-        if not has_offset:
-            raise ValueError(f"climate_profiles.{key}: need zones or from:default")
-        if block.get("from") != "default":
-            raise ValueError(f"climate_profiles.{key}: from must be default")
-        offset = float(block["offset_c"])
-        if offset >= 0:
-            raise ValueError(f"climate_profiles.{key}: offset_c must be negative")
-        entities = [str(e) for e in (block.get("entities") or [])]
-        if not entities:
-            raise ValueError(f"climate_profiles.{key}: empty entities")
         for_minutes = int(when.get("for_minutes") or block.get("for_minutes") or 1)
         if for_minutes < 1:
             raise ValueError(f"climate_profiles.{key}: for_minutes must be >= 1")
+        form_count = sum(
+            (1 if has_zones else 0, 1 if has_offset else 0, 1 if has_patch else 0, 1 if has_schedules else 0)
+        )
+        if form_count > 1:
+            kind = "hybrid"
+        elif has_zones:
+            kind = "hold"
+        elif has_offset:
+            kind = "offset"
+        elif has_patch:
+            kind = "patch"
+        else:
+            kind = "schedule"
         out.append(
             ClimateProfileSpec(
                 key=str(key),
                 mode=mode,
                 priority=priority,
                 when=when,
-                kind="offset",
-                zones={},
-                offset_c=offset,
+                kind=kind,
+                zones=zones,
+                offset_c=offset_c,
                 entities=entities,
                 for_minutes=for_minutes,
+                patch=patch,
+                schedules=schedules,
             )
         )
     return out
@@ -174,7 +228,7 @@ def schema_findings(cfg: ScheduleConfig) -> List[str]:
             errs.append(f"climate_profiles.{spec.key}: missing outdoor_at_or_below_c")
         if season == "off" and spec.when.get("outdoor_at_or_below_c") is not None:
             errs.append(f"climate_profiles.{spec.key}: off season cannot set outdoor")
-        if spec.kind == "hold":
+        if spec.zones:
             for key, zone in spec.zones.items():
                 ents = expand_schedule_key(cfg, key)
                 if not ents:
@@ -192,12 +246,82 @@ def schema_findings(cfg: ScheduleConfig) -> List[str]:
                             f"climate_profiles.{spec.key}.{key}: "
                             f"hold {zone['temp']} above lowest Default {floor}"
                         )
-        else:
+        if spec.entities:
             for key in spec.entities or []:
                 if key not in cfg.schedules:
                     errs.append(f"climate_profiles.{spec.key}: unknown entity {key}")
                 if not expand_schedule_key(cfg, key):
                     errs.append(f"climate_profiles.{spec.key}: empty expand {key}")
+        if spec.patch:
+            for key, patch in spec.patch.items():
+                if key not in cfg.schedules:
+                    errs.append(f"climate_profiles.{spec.key}: unknown patch {key}")
+                    continue
+                mode = (cfg.schedules.get(key) or {}).get("mode") or "5/2"
+                allowed = _patch_block_keys(mode)
+                for block_name, block in patch.items():
+                    if block_name not in allowed:
+                        errs.append(
+                            f"climate_profiles.{spec.key}.{key}: "
+                            f"bad day block {block_name!r}"
+                        )
+                        continue
+                    if not isinstance(block, dict):
+                        errs.append(
+                            f"climate_profiles.{spec.key}.{key}.{block_name}: "
+                            "must be a mapping"
+                        )
+                        continue
+                    for rule_key in block:
+                        if rule_key not in ("disable", "override"):
+                            errs.append(
+                                f"climate_profiles.{spec.key}.{key}.{block_name}: "
+                                f"unknown rule {rule_key!r}"
+                            )
+                    for rule in block.get("disable") or []:
+                        if not isinstance(rule, dict):
+                            errs.append(
+                                f"climate_profiles.{spec.key}.{key}: "
+                                "disable rule must be a mapping"
+                            )
+                            continue
+                        has_time = "time" in rule
+                        has_window = "from" in rule or "to" in rule
+                        if has_time == has_window or (
+                            has_window and ("from" not in rule or "to" not in rule)
+                        ):
+                            errs.append(
+                                f"climate_profiles.{spec.key}.{key}: "
+                                "disable needs time or from+to"
+                            )
+                for day in DAYS:
+                    try:
+                        patch_nodes(cfg, key, day, patch)
+                    except Exception as exc:
+                        errs.append(
+                            f"climate_profiles.{spec.key}.{key} {day}: {exc}"
+                        )
+        if spec.schedules:
+            for key, sched in spec.schedules.items():
+                if not expand_schedule_key(cfg, key):
+                    errs.append(
+                        f"climate_profiles.{spec.key}: unknown schedules {key}"
+                    )
+                    continue
+                mode = sched.get("mode") or "5/2"
+                if mode not in ("5/2", "all_days", "individual"):
+                    errs.append(
+                        f"climate_profiles.{spec.key}.{key}: "
+                        f"unknown mode {mode!r}"
+                    )
+                    continue
+                for day in DAYS:
+                    try:
+                        resolve_schedule_day(cfg, key, sched, day)
+                    except Exception as exc:
+                        errs.append(
+                            f"climate_profiles.{spec.key}.{key} {day}: {exc}"
+                        )
     outdoor = [s for s in specs if s.when.get("outdoor_at_or_below_c") is not None]
     seen_thr: Dict[float, str] = {}
     for spec in outdoor:
@@ -298,6 +422,152 @@ def offset_nodes(
     return out
 
 
+def _patch_block_keys(mode: str) -> frozenset:
+    """Allowed day-block keys for a patch under a Default mode.
+
+    Args:
+        mode: Schedule mode.
+    Returns:
+        Allowed block names.
+    """
+    if mode == "all_days":
+        return frozenset({"all_days"})
+    if mode == "5/2":
+        return frozenset({"weekday", "weekend"})
+    if mode == "individual":
+        return frozenset(DAYS)
+    raise ValueError(f"unknown mode {mode!r}")
+
+
+def _disable_nodes(
+    cfg: ScheduleConfig,
+    key: str,
+    day: str,
+    nodes: List[ResolvedNode],
+    rule: Dict[str, Any],
+) -> List[ResolvedNode]:
+    """Drop nodes matching a disable rule.
+
+    Args:
+        cfg: Config.
+        key: Schedule key.
+        day: mon..sun.
+        nodes: Current nodes.
+        rule: {time} or {from, to}.
+    Returns:
+        Nodes with matches removed.
+    """
+    has_time = "time" in rule
+    has_window = "from" in rule or "to" in rule
+    if has_time == has_window or (
+        has_window and ("from" not in rule or "to" not in rule)
+    ):
+        raise ValueError(f"disable needs time or from+to")
+    if has_time:
+        minutes, _ = resolve_token(cfg, str(rule["time"]), day, for_schedule=True)
+        kept = [n for n in nodes if n.minutes != minutes]
+        if len(kept) == len(nodes):
+            raise ValueError(f"{key} {day}: disable {rule} matches no node")
+        return kept
+    lo, _ = resolve_token(cfg, str(rule["from"]), day, for_schedule=True)
+    hi, _ = resolve_token(cfg, str(rule["to"]), day, for_schedule=True)
+    if lo == hi:
+        raise ValueError(f"{key} {day}: disable from==to {rule}")
+
+    def drop(m: int) -> bool:
+        if lo < hi:
+            return lo <= m < hi
+        return m >= lo or m < hi
+
+    kept = [n for n in nodes if not drop(n.minutes)]
+    if len(kept) == len(nodes):
+        raise ValueError(f"{key} {day}: disable {rule} matches no node")
+    return kept
+
+
+def _override_nodes(
+    cfg: ScheduleConfig,
+    key: str,
+    day: str,
+    nodes: List[ResolvedNode],
+    overrides: List[Dict[str, Any]],
+    sched: Dict[str, Any],
+) -> List[ResolvedNode]:
+    """Replace or insert override nodes.
+
+    Args:
+        cfg: Config.
+        key: Schedule key.
+        day: mon..sun.
+        nodes: Current nodes.
+        overrides: Raw override node dicts.
+        sched: Default schedule for temp_step.
+    Returns:
+        Merged node list (unsorted).
+    """
+    if not overrides:
+        return nodes
+    for raw in overrides:
+        if "ramp_to" in raw:
+            raise ValueError(f"{key} {day}: override cannot use ramp_to")
+    temp_step = float(sched.get("temp_step") or 0.5)
+    resolved = resolve_schedule_day(
+        cfg,
+        key,
+        {"mode": "all_days", "all_days": overrides, "temp_step": temp_step},
+        day,
+    )
+    by_min = {n.minutes: n for n in nodes}
+    for new in resolved:
+        old = by_min.get(new.minutes)
+        if old is None:
+            by_min[new.minutes] = new
+            continue
+        by_min[new.minutes] = replace(
+            old,
+            source=new.source,
+            temp=new.temp if new.temp is not None else old.temp,
+            hvac_mode=new.hvac_mode if new.hvac_mode is not None else old.hvac_mode,
+            preset_mode=(
+                new.preset_mode if new.preset_mode is not None else old.preset_mode
+            ),
+            fan_mode=new.fan_mode if new.fan_mode is not None else old.fan_mode,
+            swing_mode=(
+                new.swing_mode if new.swing_mode is not None else old.swing_mode
+            ),
+            is_end_setback=new.is_end_setback,
+        )
+    return list(by_min.values())
+
+
+def patch_nodes(
+    cfg: ScheduleConfig, key: str, day: str, patch: Dict[str, Any]
+) -> List[ResolvedNode]:
+    """Apply a Default patch for one key and day.
+
+    Args:
+        cfg: Config.
+        key: Schedule key.
+        day: mon..sun.
+        patch: Per-key patch mapping (weekday/weekend/... blocks).
+    Returns:
+        Patched resolved nodes.
+    """
+    sched = cfg.schedules.get(key) or {}
+    mode = sched.get("mode") or "5/2"
+    block = patch.get(day_block_key(mode, day)) or {}
+    nodes = list(resolve_day_nodes(cfg, key, day))
+    for rule in block.get("disable") or []:
+        if not isinstance(rule, dict):
+            raise ValueError(f"{key} {day}: disable rule must be a mapping")
+        nodes = _disable_nodes(cfg, key, day, nodes, rule)
+    overrides = list(block.get("override") or [])
+    if overrides:
+        nodes = _override_nodes(cfg, key, day, nodes, overrides, sched)
+    nodes.sort(key=lambda n: n.minutes)
+    return nodes
+
+
 def resolve_climate_profile_day(
     cfg: ScheduleConfig, profile_key: str, entity_key: str, day: str
 ) -> List[ResolvedNode]:
@@ -315,14 +585,16 @@ def resolve_climate_profile_day(
     spec = specs.get(profile_key)
     if spec is None:
         raise KeyError(f"unknown climate profile {profile_key}")
-    if spec.kind == "hold":
-        if entity_key not in spec.zones:
-            raise KeyError(f"{profile_key} has no zone {entity_key}")
+    if entity_key in spec.zones:
         step = float((cfg.schedules.get(entity_key) or {}).get("temp_step") or 0.5)
         return hold_nodes(spec.zones[entity_key], step)
-    if entity_key not in (spec.entities or []):
-        raise KeyError(f"{profile_key} has no entity {entity_key}")
-    return offset_nodes(cfg, entity_key, day, float(spec.offset_c))
+    if entity_key in spec.patch:
+        return patch_nodes(cfg, entity_key, day, spec.patch[entity_key])
+    if entity_key in spec.schedules:
+        return resolve_schedule_day(cfg, entity_key, spec.schedules[entity_key], day)
+    if entity_key in (spec.entities or []):
+        return offset_nodes(cfg, entity_key, day, float(spec.offset_c))
+    raise KeyError(f"{profile_key} has no zone or entity {entity_key}")
 
 
 def climate_profile_keys(cfg: ScheduleConfig, profile_key: str) -> List[str]:
@@ -336,9 +608,17 @@ def climate_profile_keys(cfg: ScheduleConfig, profile_key: str) -> List[str]:
     """
     specs = {s.key: s for s in parse_climate_profiles(cfg)}
     spec = specs[profile_key]
-    if spec.kind == "hold":
-        return list(spec.zones.keys())
-    return list(spec.entities or [])
+    keys = list(spec.zones.keys())
+    for key in spec.patch:
+        if key not in keys:
+            keys.append(key)
+    for key in spec.schedules:
+        if key not in keys:
+            keys.append(key)
+    for key in spec.entities or []:
+        if key not in keys:
+            keys.append(key)
+    return keys
 
 
 def choose_mode(
@@ -384,6 +664,56 @@ def outdoor_thresholds(specs: Sequence[ClimateProfileSpec]) -> List[float]:
     return sorted(set(values))
 
 
+def _week_zone(
+    cfg: ScheduleConfig,
+    key: str,
+    mode: str,
+    nodes_for_day: Callable[[str], List[ResolvedNode]],
+) -> Dict[str, Any]:
+    """Build one Velair zone behavior from a day-node callback.
+
+    Args:
+        cfg: Config (unused; kept for call-site symmetry).
+        key: Schedule key (unused; kept for call-site symmetry).
+        mode: Schedule mode.
+        nodes_for_day: Day -> resolved nodes.
+    Returns:
+        Zone behavior mapping.
+    """
+    del cfg, key
+    schedule: Dict[str, List[Dict[str, Any]]] = {}
+    if mode == "5/2":
+        weekday = [
+            node_to_block(n) for n in nodes_to_cs_payload(nodes_for_day("mon"))
+        ]
+        weekend = [
+            node_to_block(n) for n in nodes_to_cs_payload(nodes_for_day("sat"))
+        ]
+        for d in ("monday", "tuesday", "wednesday", "thursday", "friday"):
+            schedule[d] = list(weekday)
+        for d in ("saturday", "sunday"):
+            schedule[d] = list(weekend)
+        layout = "weekdays_weekend"
+    elif mode == "all_days":
+        blocks = [
+            node_to_block(n) for n in nodes_to_cs_payload(nodes_for_day("mon"))
+        ]
+        schedule = {DAY_NAME[d]: list(blocks) for d in DAYS}
+        layout = "all"
+    else:
+        for day in DAYS:
+            schedule[DAY_NAME[day]] = [
+                node_to_block(n) for n in nodes_to_cs_payload(nodes_for_day(day))
+            ]
+        layout = "individual"
+    return {
+        "behavior": "schedule",
+        "day_layout_key": layout,
+        "schedule": schedule,
+        "template_links": {},
+    }
+
+
 def velair_zone_payload(
     cfg: ScheduleConfig, spec: ClimateProfileSpec
 ) -> Dict[str, Any]:
@@ -396,68 +726,48 @@ def velair_zone_payload(
         entity_id -> zone behavior.
     """
     zones: Dict[str, Any] = {}
-    if spec.kind == "hold":
-        for key, zone in spec.zones.items():
-            step = float((cfg.schedules.get(key) or {}).get("temp_step") or 0.5)
-            nodes = hold_nodes(zone, step)
-            blocks = [node_to_block(n) for n in nodes_to_cs_payload(nodes)]
-            schedule = {DAY_NAME[d]: list(blocks) for d in DAYS}
-            for ent in expand_schedule_key(cfg, key):
-                zones[ent] = {
-                    "behavior": "schedule",
-                    "day_layout_key": "all",
-                    "schedule": schedule,
-                    "template_links": {},
-                }
-        return zones
+    for key, zone in spec.zones.items():
+        step = float((cfg.schedules.get(key) or {}).get("temp_step") or 0.5)
+        nodes = hold_nodes(zone, step)
+        blocks = [node_to_block(n) for n in nodes_to_cs_payload(nodes)]
+        schedule = {DAY_NAME[d]: list(blocks) for d in DAYS}
+        for ent in expand_schedule_key(cfg, key):
+            zones[ent] = {
+                "behavior": "schedule",
+                "day_layout_key": "all",
+                "schedule": schedule,
+                "template_links": {},
+            }
 
     for key in spec.entities or []:
         sched = cfg.schedules.get(key) or {}
         mode = sched.get("mode") or "5/2"
-        schedule: Dict[str, List[Dict[str, Any]]] = {}
-        if mode == "5/2":
-            weekday = [
-                node_to_block(n)
-                for n in nodes_to_cs_payload(
-                    offset_nodes(cfg, key, "mon", float(spec.offset_c))
-                )
-            ]
-            weekend = [
-                node_to_block(n)
-                for n in nodes_to_cs_payload(
-                    offset_nodes(cfg, key, "sat", float(spec.offset_c))
-                )
-            ]
-            for d in ("monday", "tuesday", "wednesday", "thursday", "friday"):
-                schedule[d] = list(weekday)
-            for d in ("saturday", "sunday"):
-                schedule[d] = list(weekend)
-            layout = "weekdays_weekend"
-        elif mode == "all_days":
-            blocks = [
-                node_to_block(n)
-                for n in nodes_to_cs_payload(
-                    offset_nodes(cfg, key, "mon", float(spec.offset_c))
-                )
-            ]
-            schedule = {DAY_NAME[d]: list(blocks) for d in DAYS}
-            layout = "all"
-        else:
-            for day in DAYS:
-                schedule[DAY_NAME[day]] = [
-                    node_to_block(n)
-                    for n in nodes_to_cs_payload(
-                        offset_nodes(cfg, key, day, float(spec.offset_c))
-                    )
-                ]
-            layout = "individual"
+        offset = float(spec.offset_c)
+        body = _week_zone(
+            cfg, key, mode, lambda d, k=key, o=offset: offset_nodes(cfg, k, d, o)
+        )
         for ent in expand_schedule_key(cfg, key):
-            zones[ent] = {
-                "behavior": "schedule",
-                "day_layout_key": layout,
-                "schedule": schedule,
-                "template_links": {},
-            }
+            zones[ent] = body
+
+    for key, patch in spec.patch.items():
+        sched = cfg.schedules.get(key) or {}
+        mode = sched.get("mode") or "5/2"
+        body = _week_zone(
+            cfg, key, mode, lambda d, k=key, p=patch: patch_nodes(cfg, k, d, p)
+        )
+        for ent in expand_schedule_key(cfg, key):
+            zones[ent] = body
+
+    for key, sched in spec.schedules.items():
+        mode = sched.get("mode") or "5/2"
+        body = _week_zone(
+            cfg,
+            key,
+            mode,
+            lambda d, k=key, s=sched: resolve_schedule_day(cfg, k, s, d),
+        )
+        for ent in expand_schedule_key(cfg, key):
+            zones[ent] = body
     return zones
 
 

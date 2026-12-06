@@ -21,7 +21,9 @@ backup-heater spikes, no stacked high-temp loads) and comfortable, then let
 
 ## Step 1: Import from Home Assistant (read-only)
 
-Run `make test` first to confirm `.env` (`HA_URL`, `HA_TOKEN`) works.
+Run `python3 sync.py test` first to confirm `.env` (`HA_URL`, `HA_TOKEN`)
+works (zipapp or `.exe` with the same `test` subcommand if that is the
+house install).
 
 Import or list:
 
@@ -29,9 +31,9 @@ Import or list:
  `friendly_name`, `min_temp`, `max_temp`, `target_temp_step`, `hvac_modes`,
  `preset_modes`, current setpoint and room temperature. These become
  `schedules` keys and `temp_step`.
-- **Existing schedules**: `make backup` saves the live Velair / Climate
- Scheduler schedules, groups and profiles to `backups/`. Use them as the
- starting point for nodes, and ask the user if they are still wanted.
+- **Existing schedules**: `python3 sync.py backup` saves the live Velair /
+ Climate Scheduler schedules, groups and profiles to `backups/`. Use them
+ as the starting point for nodes, and ask the user if they are still wanted.
 - **Groups and areas**: Velair groups, plus HA areas of each climate
  (room names help the usage questions).
 - **Automations** touching heating: DHW charge, outdoor gates, pool, season
@@ -138,7 +140,7 @@ For each climate entity:
 - Size, insulation, building mass (heavy brick/concrete vs light).
 - Heated floor area per circuit (m²), plus unheated zones (e.g. basement).
   Store under `context.house.areas_m2` (entity or zone key → m²) and
-  `heated_m2` total. Used with `make thermal` UA to judge W/m²K and design
+  `heated_m2` total. Used with `thermal` UA to judge W/m²K and design
   W/m²; not used for control.
 - Location climate: typical winter outdoor temps, design temperature.
 - Season: when does heating start and stop? Any heating-season sensor?
@@ -210,15 +212,18 @@ For each climate entity:
 
 ## Step 4: Verify and hand over
 
-- `make validate ARGS='--strict'`, `make show` for every circuit and day
- type, and walk the combined hour timeline (see `AGENTS.md`).
+- `python3 sync.py validate --strict`, `python3 sync.py show` for every
+ circuit and day type, and walk the combined hour timeline (see
+ `AGENTS.md`). Use the zipapp or `.exe` with the same flags when that is
+ the house install.
 - Show the user the new schedule as tables per `AGENTS.md`: timeline by
- circuit, before/after vs imported schedule, heat hours in-LT and off-LT
- with signed deltas.
-- `make apply` dry-run. Apply only when the user asks.
+ circuit, before/after vs imported schedule, and heat-hour / degree-hour
+ deltas from `python3 sync.py heat-hours --diff` (record a baseline first
+ if needed).
+- `python3 sync.py apply` dry-run. Apply only when the user asks.
 - If `collect.thermal` is configured, dry-run
-  `make thermal ARGS='--since <~14d> --dry-run'` and show UA / tau / C; do
-  not append a review unless the user asks.
+  `python3 sync.py thermal --since <~14d> --dry-run` and show UA / tau /
+  C; do not append a review unless the user asks.
 - Append the first `reviews` entry: what was imported, what the user
- answered, which defaults are assumptions. Run `make collect` after 2–3
- days and tune with `AGENTS.md`.
+ answered, which defaults are assumptions. Run
+ `python3 sync.py collect` after 2–3 days and tune with `AGENTS.md`.

@@ -317,34 +317,46 @@ def _expand_ramp(
     return nodes
 
 
-def resolve_day_nodes(
+def day_block_key(mode: str, day: str) -> str:
+    """Schedule-dict key that holds a day for a mode.
+
+    Args:
+        mode: all_days, 5/2, or individual.
+        day: mon..sun.
+    Returns:
+        Block key (all_days, weekday/weekend, or day name).
+    """
+    if mode == "all_days":
+        return "all_days"
+    if mode == "5/2":
+        return day_kind(day)
+    if mode == "individual":
+        return day
+    raise ValueError(f"unknown mode {mode!r}")
+
+
+def resolve_schedule_day(
     cfg: ScheduleConfig,
     entity_key: str,
+    sched: Dict[str, Any],
     day: str,
-    *,
-    profile: Optional[str] = None,
 ) -> List[ResolvedNode]:
-    """Resolve all nodes for one schedule key and day.
+    """Resolve nodes from an explicit schedule dict for one day.
 
     Args:
         cfg: Config.
-        entity_key: climate.* or group:Name.
+        entity_key: climate.* or group:Name (for ramp step defaults).
+        sched: Schedule mapping with mode and day blocks.
         day: mon..sun.
-        profile: Optional profile name overlay.
     Returns:
         Sorted ResolvedNode list.
     """
-    sched = _pick_schedule(cfg, entity_key, profile)
-    kind = day_kind(day)
     mode = sched.get("mode") or "5/2"
-    if mode == "all_days":
-        raw_nodes = list(sched.get("all_days") or [])
-    elif mode == "5/2":
-        raw_nodes = list(sched.get(kind) or [])
-    elif mode == "individual":
-        raw_nodes = list(sched.get(day) or [])
-    else:
-        raise ValueError(f"unknown mode {mode!r} for {entity_key}")
+    try:
+        block = day_block_key(mode, day)
+    except ValueError as exc:
+        raise ValueError(f"{exc} for {entity_key}") from exc
+    raw_nodes = list(sched.get(block) or [])
 
     temp_step = float(sched.get("temp_step") or 0.5)
     entity = (
@@ -387,6 +399,28 @@ def resolve_day_nodes(
 
     out.sort(key=lambda n: n.minutes)
     return out
+
+
+def resolve_day_nodes(
+    cfg: ScheduleConfig,
+    entity_key: str,
+    day: str,
+    *,
+    profile: Optional[str] = None,
+) -> List[ResolvedNode]:
+    """Resolve all nodes for one schedule key and day.
+
+    Args:
+        cfg: Config.
+        entity_key: climate.* or group:Name.
+        day: mon..sun.
+        profile: Optional profile name overlay.
+    Returns:
+        Sorted ResolvedNode list.
+    """
+    return resolve_schedule_day(
+        cfg, entity_key, _pick_schedule(cfg, entity_key, profile), day
+    )
 
 
 def _pick_schedule(

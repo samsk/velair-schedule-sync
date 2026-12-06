@@ -12,6 +12,7 @@ from lib.climate_profiles import (
     expand_schedule_key,
     offset_nodes,
     parse_climate_profiles,
+    patch_nodes,
     resolve_climate_profile_day,
     schema_findings,
     season_select_automation,
@@ -50,6 +51,37 @@ _OFFSET_COLD = {
         "climate.hc4",
         "group:Kids",
     ],
+}
+
+# Synthetic patch profile over Default hc3.
+_PATCH_COLD = {
+    "mode": "Cold patch",
+    "priority": 45,
+    "when": {
+        "heating_season": "on",
+        "outdoor_at_or_below_c": -15,
+        "for_minutes": 30,
+    },
+    "zones": {"climate.hc1": {"temp": 10, "hvac_mode": "heat"}},
+    "patch": {
+        "climate.hc3": {
+            "weekday": {
+                "disable": [{"from": "LT+1:00", "to": "LT+6:00"}],
+                "override": [{"time": "midday.start", "temp": 21.5}],
+            },
+            "weekend": {
+                "disable": [
+                    {
+                        "from": "LT_weekend_morning.start",
+                        "to": "LT_weekend_morning+4:00",
+                    },
+                    {"time": "midday.end"},
+                    {"time": "LT_weekend_afternoon.start"},
+                ],
+                "override": [{"time": "midday.start", "temp": 21.5}],
+            },
+        }
+    },
 }
 
 
@@ -131,17 +163,44 @@ def _with_offset_cold(cfg: ScheduleConfig) -> ScheduleConfig:
     return _with_profiles(cfg, profiles)
 
 
-def test_cold_holds_hc1_only(cfg: ScheduleConfig) -> None:
-    """Cold holds climate.hc1 at 10 C all day; other circuits stay Default."""
+def test_cold_hold_hc1_patch_hc2_hc3(cfg: ScheduleConfig) -> None:
+    """Cold holds hc1 at 10 C and patches hc2/hc3."""
     nodes = resolve_climate_profile_day(cfg, "cold", "climate.hc1", "mon")
     assert len(nodes) == 1
     assert nodes[0].clock == "00:00"
     assert nodes[0].temp == 10.0
     assert nodes[0].hvac_mode == "heat"
     cold_spec = next(s for s in parse_climate_profiles(cfg) if s.key == "cold")
+    assert cold_spec.kind == "hybrid"
     assert list(cold_spec.zones.keys()) == ["climate.hc1"]
-    with pytest.raises(KeyError):
-        resolve_climate_profile_day(cfg, "cold", "climate.hc2", "mon")
+    assert list(cold_spec.patch.keys()) == ["climate.hc2", "climate.hc3"]
+    assert not cold_spec.entities
+    cold_hc2 = resolve_climate_profile_day(cfg, "cold", "climate.hc2", "mon")
+    assert [(n.clock, n.temp) for n in cold_hc2] == [
+        ("00:00", 20.0),
+        ("02:00", 20.5),
+        ("11:00", 21.5),
+        ("15:00", 20.5),
+        ("22:00", 20.0),
+    ]
+    cold_hc3 = resolve_climate_profile_day(cfg, "cold", "climate.hc3", "mon")
+    assert [(n.clock, n.temp) for n in cold_hc3] == [
+        ("02:00", 20.5),
+        ("04:00", 21.0),
+        ("05:00", 21.5),
+        ("06:00", 20.5),
+        ("11:00", 21.5),
+        ("17:00", 15.5),
+    ]
+    cold_sat = resolve_climate_profile_day(cfg, "cold", "climate.hc3", "sat")
+    assert [(n.clock, n.temp) for n in cold_sat] == [
+        ("00:00", 15.5),
+        ("04:00", 20.5),
+        ("06:30", 21.5),
+        ("08:15", 20.5),
+        ("11:00", 21.5),
+        ("18:00", 15.5),
+    ]
 
 
 def test_offset_snaps_and_skips_preset_only(cfg: ScheduleConfig) -> None:
@@ -193,15 +252,18 @@ def test_kids_expands_to_both_climates(cfg: ScheduleConfig) -> None:
     assert "climate.hc1" not in body["zones"]
 
 
-def test_cold_hold_body_only_hc1(cfg: ScheduleConfig) -> None:
-    """Cold set_profile body contains only climate.hc1."""
+def test_cold_hybrid_body_hc1_hc2_hc3(cfg: ScheduleConfig) -> None:
+    """Cold set_profile body has hc1 hold plus hc2/hc3 patched weeks."""
     body = set_profile_body(
         cfg, next(s for s in parse_climate_profiles(cfg) if s.key == "cold")
     )
-    assert list(body["zones"].keys()) == ["climate.hc1"]
+    assert set(body["zones"].keys()) == {"climate.hc1", "climate.hc2", "climate.hc3"}
     mon = body["zones"]["climate.hc1"]["schedule"]["monday"]
     assert len(mon) == 1
     assert mon[0]["temperature"] == 10.0
+    assert "monday" in body["zones"]["climate.hc2"]["schedule"]
+    assert "monday" in body["zones"]["climate.hc3"]["schedule"]
+    assert "saturday" in body["zones"]["climate.hc3"]["schedule"]
 
 
 def test_off_season_hold_one_node(cfg: ScheduleConfig) -> None:
@@ -252,12 +314,12 @@ def test_reserved_mode_name_fails(cfg: ScheduleConfig) -> None:
 
 
 def test_choose_priority(cfg: ScheduleConfig) -> None:
-    """Off season beats cold; cold beats Default at <= -5 C."""
+    """Off season beats cold; cold beats Default at <= -1 C."""
     specs = parse_climate_profiles(cfg)
     assert choose_mode(specs, heating_season="off", outdoor_c=-30) == "Off season"
-    assert choose_mode(specs, heating_season="on", outdoor_c=-5) == "Cold"
-    assert choose_mode(specs, heating_season="on", outdoor_c=-5.1) == "Cold"
-    assert choose_mode(specs, heating_season="on", outdoor_c=-4.9) == "Default"
+    assert choose_mode(specs, heating_season="on", outdoor_c=-1) == "Cold"
+    assert choose_mode(specs, heating_season="on", outdoor_c=-1.1) == "Cold"
+    assert choose_mode(specs, heating_season="on", outdoor_c=-0.9) == "Default"
     assert choose_mode(specs, heating_season="on", outdoor_c=5) == "Default"
 
 
@@ -349,3 +411,225 @@ def test_forecast_schema_errors(cfg: ScheduleConfig, tmp_path: Path) -> None:
     text = "\n".join(f.format() for f in validate(loaded, strict=True))
     assert "weather." in text
     assert "direction" in text
+
+
+def _with_patch_cold(cfg: ScheduleConfig) -> ScheduleConfig:
+    """Config that also has a synthetic patch Cold profile.
+
+    Args:
+        cfg: Base config.
+    Returns:
+        ScheduleConfig with patch_cold.
+    """
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["patch_cold"] = copy.deepcopy(_PATCH_COLD)
+    return _with_profiles(cfg, profiles)
+
+
+def test_patch_disable_time(cfg: ScheduleConfig) -> None:
+    """A time disable drops only that clock."""
+    base = resolve_day_nodes(cfg, "climate.hc3", "mon")
+    patch = {"weekday": {"disable": [{"time": "00:00"}]}}
+    out = patch_nodes(cfg, "climate.hc3", "mon", patch)
+    assert all(n.clock != "00:00" for n in out)
+    assert len(out) == len(base) - 1
+
+
+def test_patch_disable_window_keeps_end(cfg: ScheduleConfig) -> None:
+    """A [from, to) window keeps the end clock."""
+    patch = {"weekday": {"disable": [{"from": "00:00", "to": "17:00"}]}}
+    out = patch_nodes(cfg, "climate.hc3", "mon", patch)
+    clocks = [n.clock for n in out]
+    assert "00:00" not in clocks
+    assert "17:00" in clocks
+
+
+def test_patch_disable_wraps_midnight(cfg: ScheduleConfig) -> None:
+    """A from>to window wraps midnight."""
+    # Current Default hc3 weekday has 00:00 22 and 22:00 22; drop both via wrap.
+    patch = {"weekday": {"disable": [{"from": "22:00", "to": "11:00"}]}}
+    out = patch_nodes(cfg, "climate.hc3", "mon", patch)
+    clocks = [n.clock for n in out]
+    assert "00:00" not in clocks
+    assert "22:00" not in clocks
+    assert "17:00" in clocks
+
+
+def test_patch_disable_no_match_fails(cfg: ScheduleConfig) -> None:
+    """A disable that hits nothing is an error."""
+    patch = {"weekday": {"disable": [{"time": "12:00"}]}}
+    with pytest.raises(ValueError, match="matches no node"):
+        patch_nodes(cfg, "climate.hc3", "mon", patch)
+
+
+def test_patch_override_merges_hvac_mode(cfg: ScheduleConfig) -> None:
+    """Override keeps inherited hvac_mode when omitted."""
+    patch = {"weekday": {"override": [{"time": "00:00", "temp": 20.0}]}}
+    out = patch_nodes(cfg, "climate.hc3", "mon", patch)
+    zero = next(n for n in out if n.clock == "00:00")
+    assert zero.temp == 20.0
+    assert zero.hvac_mode == "heat"
+
+
+def test_patch_override_inserts_new_minute(cfg: ScheduleConfig) -> None:
+    """Override can insert a new clock."""
+    patch = {
+        "weekday": {
+            "override": [{"time": "12:00", "temp": 21.0, "hvac_mode": "heat"}]
+        }
+    }
+    out = patch_nodes(cfg, "climate.hc3", "mon", patch)
+    assert any(n.clock == "12:00" and n.temp == 21.0 for n in out)
+
+
+def test_patch_bad_day_block_fails(cfg: ScheduleConfig) -> None:
+    """Unknown day block on a patch is a schema error."""
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["patch_cold"] = copy.deepcopy(_PATCH_COLD)
+    profiles["patch_cold"]["patch"]["climate.hc3"]["midday"] = {
+        "disable": [{"time": "00:00"}]
+    }
+    msgs = schema_findings(_with_profiles(cfg, profiles))
+    assert any("bad day block" in m for m in msgs)
+
+
+def test_patch_token_missing_day_fails(cfg: ScheduleConfig) -> None:
+    """Weekend token in a weekday block fails schema."""
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["patch_cold"] = {
+        "mode": "Cold patch",
+        "priority": 45,
+        "when": {
+            "heating_season": "on",
+            "outdoor_at_or_below_c": -15,
+            "for_minutes": 30,
+        },
+        "patch": {
+            "climate.hc3": {
+                "weekday": {
+                    "disable": [{"time": "LT_weekend_morning.start"}],
+                }
+            }
+        },
+    }
+    msgs = schema_findings(_with_profiles(cfg, profiles))
+    assert any("climate.hc3 mon" in m or "does not cover" in m for m in msgs)
+
+
+def test_patch_payload_weekdays_weekend(cfg: ScheduleConfig) -> None:
+    """Patch set_profile body has weekday/weekend layout for hc3."""
+    patch_cfg = _with_patch_cold(cfg)
+    body = set_profile_body(
+        patch_cfg,
+        next(s for s in parse_climate_profiles(patch_cfg) if s.key == "patch_cold"),
+    )
+    assert set(body["zones"].keys()) == {"climate.hc1", "climate.hc3"}
+    assert body["zones"]["climate.hc3"]["day_layout_key"] == "weekdays_weekend"
+    assert "monday" in body["zones"]["climate.hc3"]["schedule"]
+    assert "saturday" in body["zones"]["climate.hc3"]["schedule"]
+
+
+def test_schedules_own_week_ignores_default(cfg: ScheduleConfig) -> None:
+    """Own-week schedules do not follow Default clocks."""
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["own"] = {
+        "mode": "Own",
+        "priority": 35,
+        "when": {
+            "heating_season": "on",
+            "outdoor_at_or_below_c": -25,
+            "for_minutes": 30,
+        },
+        "schedules": {
+            "climate.hc3": {
+                "mode": "5/2",
+                "temp_step": 0.5,
+                "weekday": [
+                    {"time": "00:00", "temp": 16.0, "hvac_mode": "heat"},
+                    {"time": "12:00", "temp": 19.0, "hvac_mode": "heat"},
+                ],
+                "weekend": [
+                    {"time": "00:00", "temp": 16.0, "hvac_mode": "heat"},
+                ],
+            }
+        },
+    }
+    own = _with_profiles(cfg, profiles)
+    nodes = resolve_climate_profile_day(own, "own", "climate.hc3", "mon")
+    assert [(n.clock, n.temp) for n in nodes] == [("00:00", 16.0), ("12:00", 19.0)]
+    base = resolve_day_nodes(cfg, "climate.hc3", "mon")
+    assert [n.clock for n in nodes] != [n.clock for n in base]
+
+
+def test_schedules_payload_without_entities(cfg: ScheduleConfig) -> None:
+    """Own-week payload is written even with no offset entities."""
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["own"] = {
+        "mode": "Own",
+        "priority": 35,
+        "when": {
+            "heating_season": "on",
+            "outdoor_at_or_below_c": -25,
+            "for_minutes": 30,
+        },
+        "schedules": {
+            "climate.hc3": {
+                "mode": "5/2",
+                "temp_step": 0.5,
+                "weekday": [
+                    {"time": "00:00", "temp": 16.0, "hvac_mode": "heat"},
+                ],
+                "weekend": [
+                    {"time": "00:00", "temp": 16.0, "hvac_mode": "heat"},
+                ],
+            }
+        },
+    }
+    own = _with_profiles(cfg, profiles)
+    body = set_profile_body(
+        own, next(s for s in parse_climate_profiles(own) if s.key == "own")
+    )
+    assert "climate.hc3" in body["zones"]
+    assert body["zones"]["climate.hc3"]["schedule"]["monday"]
+
+
+def test_key_in_two_forms_fails(cfg: ScheduleConfig) -> None:
+    """A key in both zones and patch is rejected."""
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["bad"] = {
+        "mode": "Bad",
+        "priority": 35,
+        "when": {
+            "heating_season": "on",
+            "outdoor_at_or_below_c": -25,
+            "for_minutes": 30,
+        },
+        "zones": {"climate.hc3": {"temp": 15.5, "hvac_mode": "heat"}},
+        "patch": {
+            "climate.hc3": {"weekday": {"disable": [{"time": "00:00"}]}}
+        },
+    }
+    with pytest.raises(ValueError, match="in both"):
+        parse_climate_profiles(_with_profiles(cfg, profiles))
+
+
+def test_kind_single_vs_hybrid(cfg: ScheduleConfig) -> None:
+    """Single form is named; two forms are hybrid."""
+    patch_cfg = _with_patch_cold(cfg)
+    specs = {s.key: s for s in parse_climate_profiles(patch_cfg)}
+    assert specs["patch_cold"].kind == "hybrid"
+    profiles = copy.deepcopy(cfg.climate_profiles)
+    profiles["only_patch"] = {
+        "mode": "Only patch",
+        "priority": 35,
+        "when": {
+            "heating_season": "on",
+            "outdoor_at_or_below_c": -25,
+            "for_minutes": 30,
+        },
+        "patch": {
+            "climate.hc3": {"weekday": {"disable": [{"time": "00:00"}]}}
+        },
+    }
+    only = parse_climate_profiles(_with_profiles(cfg, profiles))
+    assert next(s for s in only if s.key == "only_patch").kind == "patch"

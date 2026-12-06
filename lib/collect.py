@@ -451,7 +451,29 @@ def check_collect(
 
     for msg in check_thermal(collect.get("thermal"), metric_names=metric_names):
         errors.append(msg)
+    for msg in check_heat_hours(collect.get("heat_hours")):
+        errors.append(msg)
     return errors
+
+
+def check_heat_hours(block: Any) -> List[str]:
+    """Validate optional collect.heat_hours block.
+
+    Args:
+        block: collect.heat_hours value or None.
+    Returns:
+        Error strings.
+    """
+    if block is None:
+        return []
+    if not isinstance(block, dict):
+        return ["collect.heat_hours must be a mapping"]
+    base = block.get("base_c")
+    if base is None:
+        return ["collect.heat_hours: missing base_c"]
+    if isinstance(base, bool) or not isinstance(base, (int, float)):
+        return ["collect.heat_hours.base_c: must be numeric"]
+    return []
 
 
 def check_thermal(

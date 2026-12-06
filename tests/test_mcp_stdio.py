@@ -106,6 +106,7 @@ def test_handle_initialize_and_tools_list() -> None:
         "collect",
         "thermal",
         "apply",
+        "heat_hours",
     } <= names
 
 

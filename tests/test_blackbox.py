@@ -70,6 +70,35 @@ def _run_apply(config: Path, url: str, *extra: str) -> subprocess.CompletedProce
     return _run_sync(config, url, "apply", *extra)
 
 
+def test_heat_hours_record_diff_and_apply_hint(tmp_path: Path, fake_ha: FakeHaServer) -> None:
+    """heat-hours --record / --diff and apply dry-run print the block."""
+    raw = yaml.safe_load(FIXTURE.read_text())
+    raw["collect"]["heat_hours"] = {"base_c": 15.5}
+    config = tmp_path / "house_hh.yaml"
+    config.write_text(yaml.safe_dump(raw, sort_keys=False))
+    path = tmp_path / "heat_hours.yaml"
+    recorded = _run_sync(
+        config, fake_ha.url, "heat-hours", "--record", "--baseline", str(path)
+    )
+    assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+    assert path.is_file()
+    assert "heat-hours base_c=15.5" in recorded.stdout
+
+    raw["schedules"]["climate.pool"]["weekday"][1]["temp"] = 30
+    config.write_text(yaml.safe_dump(raw, sort_keys=False))
+    changed = _run_sync(
+        config, fake_ha.url, "heat-hours", "--diff", "--baseline", str(path)
+    )
+    assert changed.returncode == 0, changed.stdout + changed.stderr
+    assert "heat-hours diff" in changed.stdout
+    assert "climate.pool" in changed.stdout
+
+    # Apply dry-run prints the heat-hours block (house baseline path may be empty).
+    dry = _run_apply(config, fake_ha.url, "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "heat-hours" in dry.stdout
+
+
 def test_compare_prints_schedule_vs_history(
     fake_ha: FakeHaServer, tmp_path: Path
 ) -> None:
@@ -289,7 +318,13 @@ def test_apply_climate_profiles_without_activate(
             },
             "from": "default",
             "offset_c": -1,
-            "entities": ["climate.hc2", "group:Kids"],
+            "entities": ["group:Kids"],
+            "patch": {
+                "climate.hc2": {
+                    "weekday": {"disable": [{"time": "06:00"}]},
+                    "weekend": {"disable": [{"time": "08:00"}]},
+                }
+            },
         },
     }
     raw["automations"]["season_select"] = {
@@ -316,6 +351,7 @@ def test_apply_climate_profiles_without_activate(
     assert "cold" in fake_ha.state.modes
     assert fake_ha.state.modes["cold"]["profile_ids"] == ["cold"]
     assert "climate.hc1" not in fake_ha.state.profiles["cold"]["zones"]
+    assert "climate.hc2" in fake_ha.state.profiles["cold"]["zones"]
     assert "climate.heating_eh1" in fake_ha.state.profiles["cold"]["zones"]
     season = fake_ha.state.automations["velair_season_select"]
     assert any(t.get("id") == "profile" for t in season["triggers"])
