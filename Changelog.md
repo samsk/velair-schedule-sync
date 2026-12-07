@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Read-only `hc-profile` command and MCP tool: room deficit, supply
+  setpoint, and pump run per circuit. Capacity from `thermal` is labeled
+  house UA times tau and is not a rank.
+- User linter `stagger_rises` (ordered daytime starts, minimum gap,
+  clock window, optional climate profile).
+- AGENTS: check a user-proposed schedule against measurements before
+  editing, and do not rank a circuit by its setpoint step.
 - Standalone Windows x64 executable (`make pack-windows`), built under
   Wine with Docker Compose. No Python installation needed on Windows.
 - README Windows setup: `.exe` init, Claude Desktop / Claude Code config,

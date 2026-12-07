@@ -23,6 +23,16 @@ inputs exist (see SETUP Measurement / Step 3).
   Cold-night e-heater measurement changes the Cold profile, not the
   Default shape. Cold may trim the early night and hold AKU only when
   the written Cold targets still hold.
+- **Check a proposed schedule against measurements before editing.**
+  Even when the user names clocks, setpoints, or a circuit order, compare
+  that proposal with recent Home Assistant data before writing
+  `schedule.yaml`: `hc-profile`, a multi-day hourly outdoor / COP /
+  backup-heater curve, `tariff.lt_vs_ht`, room temperatures, supply
+  setpoints, and non-heat-pump confounders (a hot buffer after a wood
+  fire, a compressor lockout). If the data supports a better window or
+  order, show the numbers and the trade-off and propose that alternative.
+  Keep the original clocks only after the user confirms them in light of
+  those numbers.
 - **Any change that endangers the target** (lower `min_temp_at` /
   `morning_temp_target`, empty night LT, remove a comfort rule, or a
   schedule that fails those checks) must be **explained to the user and
@@ -153,10 +163,21 @@ in view.
   requested supply temperatures to 45–50 °C, triggering the backup
   e-heater. Prefer continuous gentle baseline heat with shallow setbacks
   (e.g. 19.5–20.0 °C night, 20.5 °C day).
-- Place target temperature comfort bumps / heat-ups at midday
-  (11:00–15:00) rather than sub-zero night hours. Midday outdoor
-  temperatures and COP are at their daily peak, solar gain assists, and
-  high-temp overlaps (DHW, buffer ramps) are absent.
+- Place target temperature comfort bumps / heat-ups in the measured
+  warm part of the day rather than sub-zero night hours. Do not put
+  every circuit's rise on the same clock. Check the multi-day hourly
+  outdoor temperature, COP, and backup-heater curve first: keep
+  high-supply radiators inside the warmest hours, and let low-temp
+  floors take the cooler shoulder hours when that is what keeps the
+  starts apart (`stagger_rises`). Solar gain and the absence of DHW or
+  buffer ramps still matter.
+- Do not rank a circuit by its setpoint step, or by `C` from `thermal`
+  while that `C` is whole-house UA times tau. Rank with room deficit,
+  the circuit's supply setpoint, pump modulation, and room-influence
+  supply add from `hc-profile`.
+- Before treating an idle low-tariff hour as unused demand, check buffer
+  temperature and heat-pump output for heat that did not come from the
+  compressor (for example a wood fire charging the buffer).
 - Set the Cold profile threshold around freezing (-1 °C) rather than
   waiting for extreme cold (-5 °C). Sub-zero air brings coil frosting,
   defrost cycles, and reduced COP; activating Cold at -1 °C pauses
@@ -314,6 +335,11 @@ Start a new house from `schedule.example.yaml`.
   / `max_c` scalar or per-entity map, optional `climate_profile`,
   optional `severity: warn`). Tokens whose specifier misses the day are
   skipped. Prefer `NAME-0:15` over `.end` when an end setback is allowed.
+  `stagger_rises` (`entities` in start order, `min_rise_c`,
+  `min_gap_minutes`, optional `days`, `between.start` / `between.end`
+  with end exclusive and no midnight wrap, optional `climate_profile`,
+  optional `severity`). A circuit a profile does not own still uses its
+  Default week. Equal gap passes; a smaller gap or a reversed order fails.
 - Add or tighten constraints in the `rules` block, never in the script.
 - If a linter blocks a change, fix the schedule, not the rule. Relax a
   rule only when the user agrees, and write the reason in `reason`.
@@ -353,8 +379,8 @@ CLI once per session, then use the same argv shape for every subcommand:
   house uses
 
 Do **not** use `make` or `docker compose` for `collect`, `compare`,
-`thermal`, `forecast-check`, `validate`, `show`, `test`, `apply`,
-`backup`, or `restore`. Each `make` starts a container (latency and
+`thermal`, `hc-profile`, `forecast-check`, `validate`, `show`, `test`,
+`apply`, `backup`, or `restore`. Each `make` starts a container (latency and
 socket/permission friction). If Docker fails, switch to the host CLI
 above; do not chase `sudo make` or alternate sockets unless the user asks.
 Prefer those subcommands for metrics over one-off `lib.ha` / raw API
@@ -372,6 +398,7 @@ python3 sync.py test
 python3 sync.py collect --since <date> --dry-run
 python3 sync.py collect --since <date>
 python3 sync.py thermal --since <date> --dry-run
+python3 sync.py hc-profile --since <date>
 python3 sync.py heat-hours [--diff | --record]
 python3 sync.py forecast-check [--bias-days 12]
 python3 sync.py apply

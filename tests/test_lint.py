@@ -221,3 +221,84 @@ def test_cold_patch_morning_rule_reads_patched_day(
     bad_cfg = load_config(_write_tmp(bad_dir, data))
     text = "\n".join(f.format() for f in validate(bad_cfg))
     assert "[user:morning_hc3_cold_weekday]" in text
+
+
+def _retarget_day_rises(nodes: list, clock: str) -> None:
+    """Point midday day-rise tokens at one clock.
+
+    Args:
+        nodes: Raw schedule nodes.
+        clock: Replacement time token.
+    """
+    for node in nodes:
+        if str(node.get("time", "")).startswith("midday.start"):
+            node["time"] = clock
+
+
+def test_day_rise_order_clean(root: Path) -> None:
+    """Live daytime stagger passes, including Cold night rises inside LT."""
+    cfg = load_config(root / "schedule.yaml")
+    hits = [f for f in validate(cfg, strict=True) if f.rule_id == "day_rise_order"]
+    assert hits == [], "\n".join(f.format() for f in hits)
+
+
+def test_stagger_same_minute(schedule_raw: dict, tmp_path: Path) -> None:
+    """Day rises on the same clock fail day_rise_order."""
+    data = copy.deepcopy(schedule_raw)
+    for section in ("weekday", "weekend"):
+        _retarget_day_rises(data["schedules"]["climate.hc4"][section], "midday.start")
+        _retarget_day_rises(data["schedules"]["climate.hc3"][section], "midday.start")
+        for node in data["climate_profiles"]["cold"]["patch"]["climate.hc3"][section][
+            "override"
+        ]:
+            if str(node.get("time", "")).startswith("midday.start"):
+                node["time"] = "midday.start"
+    cfg = load_config(_write_tmp(tmp_path, data))
+    text = "\n".join(f.format() for f in validate(cfg))
+    assert "[user:day_rise_order]" in text
+    assert "11:00" in text
+
+
+def test_stagger_reversed_order(schedule_raw: dict, tmp_path: Path) -> None:
+    """Listing HC2 before HC4 fails when HC4 still starts first."""
+    data = copy.deepcopy(schedule_raw)
+    for rule in data["rules"]["user"]:
+        if rule.get("id") == "day_rise_order":
+            rule["entities"] = ["climate.hc2", "climate.hc3", "climate.hc4"]
+    cfg = load_config(_write_tmp(tmp_path, data))
+    text = "\n".join(f.format() for f in validate(cfg))
+    assert "[user:day_rise_order]" in text
+    assert "out of order" in text
+
+
+def test_stagger_cold_override_realigns(schedule_raw: dict, tmp_path: Path) -> None:
+    """A Cold override that pulls HC3 onto HC4's start fails only on Cold."""
+    data = copy.deepcopy(schedule_raw)
+    for section in ("weekday", "weekend"):
+        for node in data["climate_profiles"]["cold"]["patch"]["climate.hc3"][section][
+            "override"
+        ]:
+            if str(node.get("time", "")).startswith("midday.start"):
+                node["time"] = "midday.start-2:00"
+    cfg = load_config(_write_tmp(tmp_path, data))
+    hits = [f for f in validate(cfg) if f.rule_id == "day_rise_order"]
+    assert hits
+    assert all("(cold)" in f.message for f in hits)
+    assert not any("(default)" in f.message for f in hits)
+
+
+def test_stagger_night_window_excluded(schedule_raw: dict, tmp_path: Path) -> None:
+    """Night LT rises are outside between and do not fail the daytime rule."""
+    data = copy.deepcopy(schedule_raw)
+    cfg = load_config(_write_tmp(tmp_path, data))
+    day = [f for f in validate(cfg) if f.rule_id == "day_rise_order"]
+    assert day == []
+    for rule in data["rules"]["user"]:
+        if rule.get("id") == "day_rise_order":
+            rule["between"] = {"start": "00:00", "end": "06:00"}
+    night_dir = tmp_path / "night"
+    night_dir.mkdir()
+    night = load_config(_write_tmp(night_dir, data))
+    text = "\n".join(f.format() for f in validate(night))
+    assert "[user:day_rise_order]" in text
+    assert "02:00" in text

@@ -189,7 +189,7 @@ def test_cold_hold_hc1_patch_hc2_hc3(cfg: ScheduleConfig) -> None:
         ("04:00", 21.0),
         ("05:00", 21.5),
         ("06:00", 20.5),
-        ("11:00", 21.5),
+        ("10:00", 21.5),
         ("17:00", 15.5),
     ]
     cold_sat = resolve_climate_profile_day(cfg, "cold", "climate.hc3", "sat")
@@ -198,7 +198,7 @@ def test_cold_hold_hc1_patch_hc2_hc3(cfg: ScheduleConfig) -> None:
         ("04:00", 20.5),
         ("06:30", 21.5),
         ("08:15", 20.5),
-        ("11:00", 21.5),
+        ("10:00", 21.5),
         ("18:00", 15.5),
     ]
 

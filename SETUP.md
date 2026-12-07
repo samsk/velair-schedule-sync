@@ -191,7 +191,9 @@ For each climate entity:
 - `specifiers`: LT/HT windows and room-usage windows.
 - `rules.user`: `max_step_up` for high-temp circuits and buffers,
  `no_overlap_above` for loads that must not stack, `max_temp_outside` for
- buffers charged only in LT.
+ buffers charged only in LT, `stagger_rises` so daytime heat-up starts
+ do not land on the same clock. `python3 sync.py hc-profile --since <date>`
+ prints room deficit, supply setpoint, and pump run before those clocks move.
 - `schedules`: low-temp floors lead in the cheap window, high-temp circuits
  alone, buffer last. Setbacks for unused rooms. Use specifier offsets, not
  clock times.

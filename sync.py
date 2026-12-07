@@ -1920,6 +1920,234 @@ def cmd_thermal(args: argparse.Namespace) -> int:
 
 
 
+def cmd_hc_profile(args: argparse.Namespace) -> int:
+    """Print a read-only per-circuit demand table. Does not write yaml.
+
+    Args:
+        args: CLI args with since/until.
+    Returns:
+        Exit code.
+    """
+    from zoneinfo import ZoneInfo
+
+    from lib.hc_profile import (
+        day_rise_after_minutes,
+        first_day_rise,
+        format_profile_table,
+        mean_hour_values,
+        mean_in_clock_window,
+        post_window,
+        pre_window,
+        sensor_map,
+        span_minutes,
+        supply_add_k,
+        weekday_dates,
+        ProfileRow,
+    )
+    from lib.history import local_tz, parse_date, parse_history
+    from lib.thermal import (
+        build_daily_points,
+        extract_cooldown_segments,
+        fit_tau,
+        fit_ua,
+        hour_values_from_stats,
+    )
+
+    cfg = _cfg(args.config)
+    collect = cfg.collect or {}
+    thermal = collect.get("thermal") if isinstance(collect.get("thermal"), dict) else {}
+    circuits = [str(x) for x in (thermal.get("tau_rooms") or thermal.get("rooms") or [])]
+    if not circuits:
+        print("collect.thermal.tau_rooms is empty")
+        return 1
+    client = load_connection(args.url, args.token, root())
+    client.allow_writes = False
+    since_d = parse_date(args.since)
+    try:
+        ha_tz = str((client.get_config() or {}).get("time_zone") or "")
+    except Exception:
+        ha_tz = ""
+    zone = ZoneInfo(ha_tz) if ha_tz else local_tz()
+    now_local = datetime.now(timezone.utc).astimezone(zone)
+    until_d = parse_date(args.until) if args.until else now_local.date()
+    if until_d < since_d:
+        print("--until must be on or after --since")
+        return 1
+    bound_start = datetime.combine(since_d, datetime.min.time(), tzinfo=zone)
+    bound_end = datetime.combine(until_d, datetime.max.time(), tzinfo=zone)
+    if until_d >= now_local.date():
+        bound_end = now_local
+    days = weekday_dates(since_d, until_d)
+    after = day_rise_after_minutes(collect)
+    pre_span = span_minutes(collect, "pre_minutes", 60)
+    post_span = span_minutes(collect, "post_minutes", 60)
+    min_rise = 0.5
+
+    rises = {}
+    for entity in circuits:
+        if entity not in cfg.schedules:
+            print(f"skip {entity}: no schedule")
+            continue
+        rise = first_day_rise(
+            resolve_day_nodes(cfg, entity, "mon"),
+            after_minutes=after,
+            min_rise_c=min_rise,
+        )
+        rises[entity] = rise
+    if not rises:
+        print("no circuits")
+        return 1
+    known = [r.minutes for r in rises.values() if r is not None]
+    if not known:
+        print("no daytime rise at or after the configured clock")
+        return 1
+    earliest = min(known)
+    look_start, look_end = pre_window(earliest, pre_span)
+
+    metrics = collect.get("metrics") or {}
+    outdoor_name = str(thermal.get("outdoor_metric") or "outdoor_c")
+    produced_name = str(thermal.get("produced_metric") or "produced_kwh")
+    outdoor_stat = str((metrics.get(outdoor_name) or {}).get("stat") or "")
+    produced_stat = str((metrics.get(produced_name) or {}).get("stat") or "")
+    start_iso = bound_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    end_iso = bound_end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    stat_ids = [sid for sid in (outdoor_stat, produced_stat) if sid]
+    stats: Dict[str, Any] = {}
+    if stat_ids:
+        try:
+            stats = client.statistics(stat_ids, start_iso, end_iso, period="hour")
+        except Exception as exc:
+            print(f"statistics error: {exc}")
+            stats = {}
+
+    def fetch(entity_id: str) -> List[Any]:
+        try:
+            return client.history(entity_id, bound_start.isoformat(), bound_end.isoformat())
+        except Exception as exc:
+            print(f"history error {entity_id}: {exc}")
+            return []
+
+    def samples_of(entity_id: str) -> List[Any]:
+        return parse_history(fetch(entity_id))
+
+    def pairs(samples: Sequence[Any]) -> List[Tuple[datetime, float]]:
+        return [(s.when, float(s.actual)) for s in samples if s.actual is not None]
+
+    curves = (cfg.context or {}).get("heating_curves") or {}
+    areas = ((cfg.context or {}).get("house") or {}).get("areas_m2") or {}
+    outdoor_by_hour = hour_values_from_stats(
+        stats.get(outdoor_stat) or [], tz=zone, field="mean", fallback_field="state"
+    )
+    produced_by_hour = hour_values_from_stats(
+        stats.get(produced_stat) or [], tz=zone, field="state", fallback_field="change"
+    )
+    outdoor_mean = mean_hour_values(outdoor_by_hour, days, look_start, look_end)
+
+    ua_w = None
+    if produced_stat and outdoor_stat:
+        # Tau only. Indoor mean is not required for the printed deficit.
+        days_fit = build_daily_points(
+            produced_rows=stats.get(produced_stat) or [],
+            outdoor_rows=stats.get(outdoor_stat) or [],
+            indoor_by_hour={},
+            reference_indoor_c=float(thermal.get("reference_indoor_c") or 21.0),
+            tz=zone,
+        )
+        ua = fit_ua(days_fit, min_days=int(thermal.get("min_days") or 5))
+        if ua is not None:
+            ua_w = ua.ua_zero_w_k
+
+    rows = []
+    for entity, rise in rises.items():
+        mapped = sensor_map(collect, entity)
+        room_id = mapped.get("room") or entity
+        room_samples = samples_of(room_id)
+        tau_h = None
+        c_val = None
+        if produced_stat:
+            segments = extract_cooldown_segments(
+                entity=entity,
+                samples=samples_of(entity),
+                produced_by_hour=produced_by_hour,
+                outdoor_by_hour=outdoor_by_hour,
+                tz=zone,
+                min_hours=float(thermal.get("min_cooldown_hours") or 3),
+            )
+            fit = fit_tau(
+                segments,
+                ua_w_k=ua_w,
+                min_hours=float(thermal.get("min_cooldown_hours") or 3),
+            )
+            if fit is not None:
+                tau_h = fit.tau_h
+                c_val = fit.c_kwh_per_k
+        t_room = None
+        t_set = None
+        deficit = None
+        step = None
+        sup_pre = sup_post = pump_pre = pump_post = None
+        if rise is not None:
+            t_room = mean_in_clock_window(
+                pairs(room_samples), days, look_start, look_end, zone
+            )
+            t_set = rise.temp_c
+            step = rise.step_k
+            if t_room is not None:
+                deficit = t_set - t_room
+            post_start, post_end = post_window(rise.minutes, post_span)
+            if mapped.get("supply"):
+                supply_pairs = pairs(samples_of(mapped["supply"]))
+                sup_pre = mean_in_clock_window(
+                    supply_pairs, days, look_start, look_end, zone
+                )
+                sup_post = mean_in_clock_window(
+                    supply_pairs, days, post_start, post_end, zone
+                )
+            if mapped.get("pump"):
+                pump_pairs = pairs(samples_of(mapped["pump"]))
+                pump_pre = mean_in_clock_window(
+                    pump_pairs, days, look_start, look_end, zone
+                )
+                pump_post = mean_in_clock_window(
+                    pump_pairs, days, post_start, post_end, zone
+                )
+        influence = None
+        curve = curves.get(entity) if isinstance(curves, dict) else None
+        if isinstance(curve, dict) and curve.get("room_influence_k") is not None:
+            influence = float(curve["room_influence_k"])
+        area = None
+        if isinstance(areas, dict) and areas.get(entity) is not None:
+            area = float(areas[entity])
+        rows.append(
+            ProfileRow(
+                entity=entity,
+                sensor_id=room_id,
+                tau_h=tau_h,
+                c_kwh_per_k=c_val,
+                area_m2=area,
+                t_room_c=t_room,
+                t_set_c=t_set,
+                deficit_k=deficit,
+                step_k=step,
+                supply_pre_c=sup_pre,
+                supply_post_c=sup_post,
+                pump_pre=pump_pre,
+                pump_post=pump_post,
+                supply_add_k=supply_add_k(influence, deficit),
+            )
+        )
+
+    print(
+        f"# hc-profile weekdays {since_d.isoformat()}..{until_d.isoformat()} "
+        f"pre {look_start // 60:02d}:{look_start % 60:02d}-"
+        f"{look_end // 60:02d}:{look_end % 60:02d} "
+        f"outdoor_mean={outdoor_mean if outdoor_mean is None else round(outdoor_mean, 2)}"
+    )
+    print(format_profile_table(rows))
+    print("read-only: schedule not written")
+    return 0
+
+
 def cmd_forecast_check(args: argparse.Namespace) -> int:
     """Read-only forecast and outdoor decision check.
 
@@ -2349,6 +2577,14 @@ def build_parser() -> argparse.ArgumentParser:
     th.add_argument("--until", default=None, help="YYYY-MM-DD (default: today)")
     th.add_argument("--dry-run", action="store_true")
     th.set_defaults(func=cmd_thermal)
+
+    hp = sub.add_parser(
+        "hc-profile",
+        help="Read-only circuit demand table (room, supply, pump)",
+    )
+    hp.add_argument("--since", required=True)
+    hp.add_argument("--until", default=None, help="YYYY-MM-DD (default: today)")
+    hp.set_defaults(func=cmd_hc_profile)
 
     fc = sub.add_parser(
         "forecast-check", help="Read-only forecast / outdoor decision check"

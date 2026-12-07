@@ -22,6 +22,7 @@ LIB_MODULES = [
     "config.py",
     "cs_api.py",
     "ha.py",
+    "hc_profile.py",
     "heat_hours.py",
     "helpers.py",
     "history.py",

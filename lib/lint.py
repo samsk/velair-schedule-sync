@@ -43,6 +43,7 @@ USER_TYPES = {
     "forbid_node_keys",
     "min_temp_at",
     "max_temp_at",
+    "stagger_rises",
     "time_grid",
     "temp_bounds",
     "temp_step_multiple",
@@ -1099,6 +1100,122 @@ def lint_max_temp_at(cfg: ScheduleConfig, rule: Dict[str, Any]) -> List[Finding]
     return out
 
 
+def _up_steps(
+    nodes: Sequence[ResolvedNode], min_rise_c: float
+) -> List[Tuple[int, float]]:
+    """Upward steps at least min_rise_c.
+
+    Args:
+        nodes: Resolved day nodes.
+        min_rise_c: Minimum rise that counts.
+    Returns:
+        (minutes, delta) pairs.
+    """
+    prev: Optional[float] = None
+    out: List[Tuple[int, float]] = []
+    for node in nodes:
+        if node.temp is None:
+            continue
+        temp = float(node.temp)
+        if prev is not None and temp > prev + min_rise_c - 1e-9:
+            out.append((int(node.minutes), temp - prev))
+        prev = temp
+    return out
+
+
+def lint_stagger_rises(cfg: ScheduleConfig, rule: Dict[str, Any]) -> List[Finding]:
+    """User stagger_rises: daytime starts stay in entity order and apart.
+
+    Args:
+        cfg: Config.
+        rule: Rule dict with entities, min_rise_c, min_gap_minutes, optional
+            days, between, climate_profile, severity.
+    Returns:
+        Findings. One per day and profile when the order or gap fails.
+    """
+    rid = str(rule.get("id") or "stagger_rises")
+    severity = str(rule.get("severity") or "error")
+    entities = [str(e) for e in (rule.get("entities") or [])]
+    min_rise = float(rule.get("min_rise_c", 0.5))
+    gap = int(rule.get("min_gap_minutes") or 0)
+    days = [str(d) for d in (rule.get("days") or DAYS)]
+    between = rule.get("between") or {}
+    if not isinstance(between, dict) or "start" not in between or "end" not in between:
+        return [
+            Finding(
+                "user",
+                rid,
+                severity,
+                ",".join(entities) or "-",
+                "-",
+                "stagger_rises needs between.start and between.end",
+            )
+        ]
+    start_m = parse_clock(str(between["start"]))
+    end_m = parse_clock(str(between["end"]))
+    profiles: List[Optional[str]]
+    named = rule.get("climate_profile")
+    if named:
+        profiles = [str(named)]
+    else:
+        profiles = [None]
+        if cfg.climate_profiles:
+            from .climate_profiles import parse_climate_profiles
+
+            try:
+                profiles.extend(spec.key for spec in parse_climate_profiles(cfg))
+            except Exception as exc:
+                return [
+                    Finding("user", rid, severity, "climate_profiles", "-", str(exc))
+                ]
+
+    out: List[Finding] = []
+    for profile in profiles:
+        label = profile or "default"
+        for day in days:
+            present: List[Tuple[str, int]] = []
+            for ent in entities:
+                if ent not in cfg.schedules:
+                    continue
+                try:
+                    nodes = _nodes_for_temp_at_rule(cfg, ent, day, profile)
+                except KeyError:
+                    # Profile does not own this circuit; its Default week still runs.
+                    if not profile:
+                        continue
+                    nodes = resolve_day_nodes(cfg, ent, day)
+                except Exception:
+                    continue
+                rises = [
+                    minutes
+                    for minutes, _delta in _up_steps(nodes, min_rise)
+                    if start_m <= minutes < end_m
+                ]
+                if rises:
+                    present.append((ent, rises[0]))
+            if len(present) < 2:
+                continue
+            times = [minutes for _ent, minutes in present]
+            too_close = any(later - earlier < gap for earlier, later in zip(times, times[1:]))
+            if not too_close:
+                continue
+            clocks = ", ".join(
+                f"{ent} {minutes // 60:02d}:{minutes % 60:02d}"
+                for ent, minutes in present
+            )
+            out.append(
+                Finding(
+                    "user",
+                    rid,
+                    severity,
+                    ",".join(ent for ent, _minutes in present),
+                    day,
+                    f"day rises {clocks} closer than {gap} min or out of order ({label})",
+                )
+            )
+    return out
+
+
 def lint_config_schema(cfg: ScheduleConfig) -> List[Finding]:
     """Validate collect and automation schema.
 
@@ -1418,6 +1535,8 @@ def validate(
             findings.extend(lint_min_temp_at(cfg, rule))
         elif rtype == "max_temp_at":
             findings.extend(lint_max_temp_at(cfg, rule))
+        elif rtype == "stagger_rises":
+            findings.extend(lint_stagger_rises(cfg, rule))
 
     if strict:
         for f in findings:

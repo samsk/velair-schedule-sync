@@ -453,6 +453,44 @@ def check_collect(
         errors.append(msg)
     for msg in check_heat_hours(collect.get("heat_hours")):
         errors.append(msg)
+    for msg in check_hc_profile(collect.get("hc_profile")):
+        errors.append(msg)
+    return errors
+
+
+def check_hc_profile(block: Any) -> List[str]:
+    """Validate optional collect.hc_profile sensor map.
+
+    Args:
+        block: collect.hc_profile value or None.
+    Returns:
+        Error strings.
+    """
+    if block is None:
+        return []
+    if not isinstance(block, dict):
+        return ["collect.hc_profile must be a mapping"]
+    errors: List[str] = []
+    sensors = block.get("sensors")
+    if sensors is None:
+        return errors
+    if not isinstance(sensors, dict):
+        return ["collect.hc_profile.sensors must be a mapping"]
+    allowed = {"supply", "pump", "room"}
+    for entity, spec in sensors.items():
+        if not isinstance(spec, dict):
+            errors.append(f"collect.hc_profile.sensors.{entity}: must be a mapping")
+            continue
+        unknown = set(spec) - allowed
+        for key in sorted(unknown):
+            errors.append(
+                f"collect.hc_profile.sensors.{entity}: unknown key {key!r}"
+            )
+        for key in allowed:
+            if key in spec and not isinstance(spec[key], str):
+                errors.append(
+                    f"collect.hc_profile.sensors.{entity}.{key}: must be a string"
+                )
     return errors
 
 

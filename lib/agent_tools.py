@@ -208,6 +208,20 @@ def collect(*, since: str, dry_run: bool = True) -> str:
     return _capture(lambda: sync_mod.cmd_collect(_ns(since=since, dry_run=dry_run)))
 
 
+def hc_profile(*, since: str, until: Optional[str] = None) -> str:
+    """Read-only per-circuit demand table.
+
+    Args:
+        since: YYYY-MM-DD start.
+        until: Optional end date.
+    Returns:
+        Command output. Does not write the schedule.
+    """
+    return _capture(
+        lambda: sync_mod.cmd_hc_profile(_ns(since=since, until=until))
+    )
+
+
 def thermal(*, since: str, until: Optional[str] = None, dry_run: bool = True) -> str:
     """Fit UA and cool-down tau.
 
@@ -362,6 +376,18 @@ def tool_defs() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "hc_profile",
+            "description": "Read-only circuit demand table; does not write the schedule",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": {"type": "string"},
+                    "until": {"type": "string"},
+                },
+                "required": ["since"],
+            },
+        },
+        {
             "name": "thermal",
             "description": "Fit UA/tau; dry_run defaults true",
             "inputSchema": {
@@ -441,6 +467,8 @@ def call_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
             since=str(args["since"]),
             dry_run=bool(args.get("dry_run", True)),
         )
+    if name == "hc_profile":
+        return hc_profile(since=str(args["since"]), until=args.get("until"))
     if name == "thermal":
         return thermal(
             since=str(args["since"]),
